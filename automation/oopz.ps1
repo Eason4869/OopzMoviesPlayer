@@ -17,6 +17,7 @@ try {
     $null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
     $null = [Windows.Graphics.Imaging.SoftwareBitmap,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
     $null = [Windows.Media.Ocr.OcrResult,Windows.Foundation,ContentType=WindowsRuntime]
+    $null = [Windows.Globalization.Language,Windows.Globalization,ContentType=WindowsRuntime]
     Add-Type -ReferencedAssemblies System.Drawing @'
 using System;
 using System.Collections.Generic;
@@ -111,6 +112,7 @@ public static class ProjectionDesktop {
     }
     $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
     if (-not $engine) { throw 'Windows 未安装可用的文字识别语言。' }
+    $numberEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('en-US'))
     $client = Get-Process -Name oopz -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
     if (-not $client) { throw '正在等待 Oopz 客户端窗口。' }
     $handle = $client.MainWindowHandle
@@ -157,7 +159,7 @@ public static class ProjectionDesktop {
         (($text.Trim() -replace '(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])', '') -replace '\s*([（）()])\s*', '$1')
     }
 
-    function Read-Frame([Drawing.Bitmap]$frame, [Drawing.Rectangle]$region) {
+    function Read-Frame([Drawing.Bitmap]$frame, [Drawing.Rectangle]$region, $recognizer = $engine) {
         $region = [Drawing.Rectangle]::Intersect($windowRegion, $region)
         if ($region.Width -lt 2 -or $region.Height -lt 2) { return }
         $file = Join-Path ([IO.Path]::GetTempPath()) ('oopz-projection-' + [guid]::NewGuid().ToString('N') + '.png')
@@ -174,7 +176,7 @@ public static class ProjectionDesktop {
             try {
                 $decoder = Await-WinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
                 $software = Await-WinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-                try { $found = Await-WinRt ($engine.RecognizeAsync($software)) ([Windows.Media.Ocr.OcrResult]) } finally { $software.Dispose() }
+                try { $found = Await-WinRt ($recognizer.RecognizeAsync($software)) ([Windows.Media.Ocr.OcrResult]) } finally { $software.Dispose() }
             } finally { $stream.Dispose() }
             foreach ($line in $found.Lines) {
                 $words = @($line.Words)
@@ -235,7 +237,7 @@ public static class ProjectionDesktop {
         }
     }
 
-    function Click($where, [switch]$Twice) {
+    function Click($where, [switch]$Twice, [switch]$MoveOnly) {
         if (-not $where) { throw '没有找到要操作的 Oopz 控件。' }
         if (-not $windowRegion.Contains([int]$where.x,[int]$where.y)) { throw 'Oopz 控件不在窗口可视范围内。' }
         $point = [ProjectionDesktop+Pt]::new()
@@ -252,6 +254,7 @@ public static class ProjectionDesktop {
             Confirm-WindowBounds
             if ([ProjectionDesktop]::GetAncestor([ProjectionDesktop]::WindowFromPhysicalPoint($point), 2) -ne $handle) { throw 'Oopz 控件被其他窗口遮挡。' }
             if (-not [ProjectionDesktop]::SetPhysicalCursorPos($point.X, $point.Y)) { throw 'Windows 没有接受 Oopz 控件位置。' }
+            if ($MoveOnly) { Start-Sleep -Milliseconds 850; return }
             [ProjectionDesktop]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
             [ProjectionDesktop]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
             if ($Twice) {
@@ -303,9 +306,18 @@ public static class ProjectionDesktop {
         if ($preview) { Center $preview }
     }
 
+    function Find-SidebarEdge([Drawing.Bitmap]$frame, $search) {
+        $edgeLimit = if ($search) { $search.left } else { 540*$layoutScale }
+        [ProjectionDesktop]::SidebarEdge($frame, [int](120*$layoutScale), [int]$edgeLimit,
+            [int](3*$layoutScale), [int][Math]::Min($frame.Height*.25, 80*$layoutScale))
+    }
+
     function Find-Avatar([Drawing.Bitmap]$frame, $search) {
         if (-not $search) { return }
-        $area = Region ($search.left - 160*$layoutScale) ($search.y - 23*$layoutScale) ($search.left - 72*$layoutScale) ($search.y + 23*$layoutScale)
+        $edge = Find-SidebarEdge $frame $search
+        $right = if ($edge) { $edge } else { $search.left - 72*$layoutScale }
+        $left = $right - 88*$layoutScale
+        $area = Region $left ($search.y - 23*$layoutScale) $right ($search.y + 23*$layoutScale)
         $avatar = [ProjectionDesktop]::Marks($frame, $area, $false) | Where-Object {
             $_.Width -ge 21*$layoutScale -and $_.Height -ge 21*$layoutScale -and
             $_.Width -le 39*$layoutScale -and $_.Height -le 39*$layoutScale -and
@@ -328,6 +340,47 @@ public static class ProjectionDesktop {
         }
     }
 
+    function Read-DomainBadges([Drawing.Bitmap]$frame, $lines) {
+        foreach ($line in $lines) {
+            if ($line.key -notmatch '(?:id:?|d:)(?<id>[0-9]{6,24})$') { continue }
+            $id = $Matches.id
+            if ($numberEngine) {
+                # Chinese OCR can read a bold 3 as 5. Verify the numeric badge with the English model.
+                $number = $line.words | Where-Object { $_.key -match '[0-9]{6,24}' } | Select-Object -Last 1
+                $left = if ($number) { $number.left } else { $line.left }
+                $area = Region ($left - 4*$layoutScale) ($line.y - $line.height) ($line.right + 4*$layoutScale) ($line.y + $line.height)
+                $reading = Read-Frame $frame $area $numberEngine | Where-Object { $_.key -match '(?:^|id:?)\d{6,24}$' } | Select-Object -First 1
+                if ($reading -and $reading.key -match '(?:^|id:?)(?<id>[0-9]{6,24})$') { $id = $Matches.id }
+            }
+            [pscustomobject]@{id=$id; y=$line.y; left=$line.left}
+        }
+    }
+
+    function Find-DomainEntry($lines, $badges, [string]$id, [string]$name) {
+        $heading = Find-Line $lines '搜索结果'
+        if (-not $heading) { return }
+        $results = @($badges | Where-Object { $_.id -eq $id -and $_.y -gt $heading.y -and $_.left -gt $heading.left })
+        if ($results.Count -ne 1) { return }
+        $badge = $results[0]
+        $row = @($lines | Where-Object { $_.y -gt $heading.y -and [Math]::Abs($_.y - $badge.y) -le 29*$layoutScale })
+        $enter = Find-Line $row '进入域'
+        if (-not $enter) { $enter = Find-Line $row '前往域' }
+        if ($enter) { return $enter }
+        $titles = @($row | Where-Object { $_.left -ge $heading.left -and $_.left -lt $badge.left -and [Math]::Abs($_.y - $badge.y) -le 11*$layoutScale })
+        if ($name) { return Find-Line $titles $name }
+        $titles = @($titles | Where-Object { $_.key -match '[\u3400-\u9fffA-Za-z]' })
+        if ($titles.Count -eq 1) { $titles[0] }
+    }
+
+    function Find-VisibleDomainEntry {
+        $frame = Get-Frame
+        try {
+            $lookup = @(Read-Text $frame $windowRegion)
+            $badges = @(Read-DomainBadges $frame $lookup)
+            Find-DomainEntry $lookup $badges $settings.Domain $settings.DomainLabel
+        } finally { $frame.Dispose() }
+    }
+
     $toolbar = Region 0 0 (950*$layoutScale) (61*$layoutScale)
     $searchLabel = '搜索你感兴趣的域'
     $identityVerified = $false
@@ -335,6 +388,11 @@ public static class ProjectionDesktop {
         $stage = '核验放映账号'
         if ($context.action -eq 'share' -and -not $settings.BroadcastAccountId) {throw '请先在 Oopz 管理中识别并绑定客户端放映账号。'}
         $page = @(Inspect $windowRegion)
+        if ($context.locateDomain -and (Find-Line $page '搜索结果')) {
+            $entry = Find-VisibleDomainEntry
+            if ($entry) { Click $entry } else { Click (Find-Line @(Inspect $toolbar) $searchLabel) }
+            $page = @(Inspect $windowRegion)
+        }
         if ((Find-Line $page '开始共享') -and (Find-Line $page '共享该程序的声音')) {
             $cancel = Find-Line $page '取消' -exact $true
             if ($cancel) {
@@ -389,20 +447,28 @@ public static class ProjectionDesktop {
         }
     }
 
-    $frame = Get-Frame
-    try {
-        $top = @(Read-Frame $frame $toolbar)
-        $search = Find-Line $top $searchLabel
-        $edgeLimit = if ($search) { $search.left } else { 540*$layoutScale }
-        $sideWidth = [ProjectionDesktop]::SidebarEdge($frame, [int](120*$layoutScale),
-            [int]$edgeLimit, [int](3*$layoutScale), [int][Math]::Min($height*.25, 80*$layoutScale))
-        $side = if ($sideWidth) { @(Read-Frame $frame (Region 0 $toolbar.Bottom $sideWidth $height)) }
-    } finally { $frame.Dispose() }
-    $ids = @($side | Where-Object { $_.key -match 'id[：:]?[0-9]{6,24}$' })
+    function Read-DomainView {
+        $frame = Get-Frame
+        try {
+            $top = @(Read-Frame $frame $toolbar)
+            $search = Find-Line $top $searchLabel
+            $edge = Find-SidebarEdge $frame $search
+            $side = if ($edge) { @(Read-Frame $frame (Region 0 $toolbar.Bottom $edge $height)) }
+            [pscustomobject]@{top=$top; search=$search; edge=$edge; side=$side; badges=@(Read-DomainBadges $frame $side)}
+        } finally { $frame.Dispose() }
+    }
+
+    function Find-CurrentDomain($view) {
+        $view.badges | Where-Object id -eq $settings.Domain | Select-Object -First 1
+    }
+
+    $view = Read-DomainView
     if ($context.action -eq 'discover') {
-        $id = $ids | Sort-Object y | Select-Object -First 1
-        if (-not $id -or $id.key -notmatch 'id[：:]?([0-9]{6,24})$') { throw '没有识别到 Oopz 域。请在桌面客户端的频道列表中打开要使用的域。' }
-        $domainId = $Matches[1]
+        $side = $view.side
+        $sideWidth = $view.edge
+        $id = $view.badges | Sort-Object y | Select-Object -First 1
+        if (-not $id) { throw '没有识别到 Oopz 域。请在桌面客户端的频道列表中打开要使用的域。' }
+        $domainId = $id.id
         $title = $side | Where-Object { $_.y -lt $id.y -and [Math]::Abs($_.left - $id.left) -lt 75*$layoutScale } | Sort-Object y -Descending | Select-Object -First 1
         $bodyLeft = Region $sideWidth $toolbar.Bottom $width ($toolbar.Bottom + 368*$layoutScale)
         $headings = @(Inspect $bodyLeft)
@@ -420,39 +486,55 @@ public static class ProjectionDesktop {
         Reply $true '已识别桌面客户端当前打开的域和频道。' @() @(@{id=$domainId;name=$name;textChannels=@($textNames | Sort-Object -Unique);voiceChannels=@($voices | Sort-Object -Unique)})
         return
     }
-    $domain = $ids | Where-Object { $_.key -match ('id[：:]?' + [regex]::Escape($settings.Domain) + '$') } | Select-Object -First 1
+    $domain = Find-CurrentDomain $view
     if (-not $domain) {
         if ($context.locateDomain -and -not $context.readOnly) {
-            if ($search) {
-                Click $search
-                if ([ProjectionDesktop]::GetAncestor([ProjectionDesktop]::GetForegroundWindow(), 2) -eq $handle) {
-                    [ProjectionDesktop]::keybd_event(17, 0, 0, [UIntPtr]::Zero)
-                    [ProjectionDesktop]::keybd_event(65, 0, 0, [UIntPtr]::Zero)
-                    [ProjectionDesktop]::keybd_event(65, 0, 2, [UIntPtr]::Zero)
-                    [ProjectionDesktop]::keybd_event(17, 0, 2, [UIntPtr]::Zero)
-                    foreach ($digit in $settings.Domain.ToCharArray()) {
-                        [ProjectionDesktop]::keybd_event([byte]$digit, 0, 0, [UIntPtr]::Zero)
-                        [ProjectionDesktop]::keybd_event([byte]$digit, 0, 2, [UIntPtr]::Zero)
-                    }
-                    [ProjectionDesktop]::keybd_event(13, 0, 0, [UIntPtr]::Zero)
-                    [ProjectionDesktop]::keybd_event(13, 0, 2, [UIntPtr]::Zero)
-                    Start-Sleep -Milliseconds 1100
-                    $lookup = @(Inspect (Region $sideWidth $toolbar.Bottom $width $height))
-                        $hit = $lookup | Where-Object { $_.key -match ('(?<![0-9])' + [regex]::Escape($settings.Domain) + '(?![0-9])') } | Select-Object -First 1
-                    if ($hit) {
-                        $near = @($lookup | Where-Object { [Math]::Abs($_.y - $hit.y) -lt 52*$layoutScale })
-                        $enter = Find-Line $near '进入域'
-                        if (-not $enter) { $enter = Find-Line $near '前往域' }
-                        if ($enter) { Click $enter; throw '已打开保存的 Oopz 域，正在识别频道。' }
-                    }
+            $stage = '进入指定域'
+            $search = $view.search
+            if (-not $search) {
+                $back = Find-Line $view.top '返回' -exact $true
+                if ($back) {
+                    Click $back
+                    $view = Read-DomainView
+                    $domain = Find-CurrentDomain $view
+                    $search = $view.search
                 }
-            } else {
-                $back = Find-Line $top '返回' -exact $true
-                if ($back) { Click $back; throw '已返回 Oopz 频道视图，正在定位已保存的域。' }
+            }
+            if (-not $domain -and -not $search) { throw '未识别到 Oopz 的域搜索入口。' }
+            if (-not $domain) {
+                Click $search
+                if ([ProjectionDesktop]::GetAncestor([ProjectionDesktop]::GetForegroundWindow(), 2) -ne $handle) {
+                    throw 'Oopz 尚未取得焦点，无法搜索指定域。'
+                }
+                [ProjectionDesktop]::keybd_event(17, 0, 0, [UIntPtr]::Zero)
+                [ProjectionDesktop]::keybd_event(65, 0, 0, [UIntPtr]::Zero)
+                [ProjectionDesktop]::keybd_event(65, 0, 2, [UIntPtr]::Zero)
+                [ProjectionDesktop]::keybd_event(17, 0, 2, [UIntPtr]::Zero)
+                foreach ($digit in $settings.Domain.ToCharArray()) {
+                    [ProjectionDesktop]::keybd_event([byte]$digit, 0, 0, [UIntPtr]::Zero)
+                    [ProjectionDesktop]::keybd_event([byte]$digit, 0, 2, [UIntPtr]::Zero)
+                }
+                [ProjectionDesktop]::keybd_event(13, 0, 0, [UIntPtr]::Zero)
+                [ProjectionDesktop]::keybd_event(13, 0, 2, [UIntPtr]::Zero)
+                for ($attempt = 0; $attempt -lt 6 -and -not $enter; $attempt++) {
+                    Start-Sleep -Milliseconds 350
+                    $enter = Find-VisibleDomainEntry
+                }
+                if (-not $enter) { throw '搜索结果中未找到与配置域 ID 一致的入口。' }
+                Click $enter
+                for ($attempt = 0; $attempt -lt 4 -and -not $domain; $attempt++) {
+                    Start-Sleep -Milliseconds 280
+                    $view = Read-DomainView
+                    $domain = Find-CurrentDomain $view
+                    if ($domain -and (Find-Line @(Inspect $windowRegion) '搜索结果' -exact $true)) { $domain = $null }
+                }
+                if (-not $domain) { throw '已点击搜索结果，但未确认目标域频道列表已打开。' }
             }
         }
-        throw ('正在定位已保存的 Oopz 域 ' + $settings.Domain + '。')
+        if (-not $domain) { throw '当前客户端未显示已配置的 Oopz 域。' }
     }
+    $sideWidth = $view.edge
+    $side = $view.side
     $labelArea = Region 0 $toolbar.Bottom $sideWidth $height
     $labels = $side
     $voice = @(Find-VoiceRow $labels $settings.VoiceChannel | Where-Object { $_.y -gt $domain.y })
@@ -524,12 +606,44 @@ public static class ProjectionDesktop {
         } finally { $frame.Dispose() }
     }
 
+    function Find-StopIcon {
+        $rail = Region $sideWidth $toolbar.Bottom ($sideWidth + 182*$layoutScale) $height
+        $frame = Get-Frame
+        try {
+            $status = Read-Text $frame $rail | Where-Object { $_.key -match '1080p|60帧|发起端' } | Select-Object -First 1
+            if (-not $status) { return }
+            # OCR sometimes merges the monitor icon into the same line as the quality badges.
+            $area = Region $sideWidth ($status.y - 12*$layoutScale) $status.right ($status.y + 12*$layoutScale)
+            $icons = [ProjectionDesktop]::Marks($frame, $area, $false) | Where-Object {
+                $_.Width -ge 10*$layoutScale -and $_.Width -le 24*$layoutScale -and
+                $_.Height -ge 8*$layoutScale -and $_.Height -le 22*$layoutScale -and
+                $_.Top -lt $status.y -and $_.Bottom -gt $status.y
+            } | Sort-Object Left
+        } finally { $frame.Dispose() }
+        foreach ($icon in $icons) {
+            $point = Center $icon
+            Click $point -MoveOnly
+            $tooltip = Region ($icon.Left - 47*$layoutScale) ($icon.Top - 48*$layoutScale) ($icon.Right + 47*$layoutScale) $icon.Top
+            $hint = @(Inspect $tooltip)
+            if ((Find-Line $hint '停止共享' -exact $true) -or (Find-Line $hint '结束共享' -exact $true)) { return $point }
+        }
+    }
+
     if ($context.action -eq 'stop') {
-        $preview = @(Inspect $windowRegion)
-        $stop = Find-Line $preview '停止共享'
-        if (-not $stop) { $stop = Find-Line $preview '结束共享' }
+        $stop = Find-StopIcon
+        if (-not $stop) {
+            $preview = @(Inspect $windowRegion)
+            $stop = Find-Line $preview '停止共享'
+            if (-not $stop) { $stop = Find-Line $preview '结束共享' }
+        }
         if (-not $stop) { throw '当前 Oopz 界面没有识别到停止共享按钮。' }
         Click $stop
+        for ($attempt = 0; $attempt -lt 3 -and -not $ended; $attempt++) {
+            Start-Sleep -Milliseconds 250
+            $head = @(Inspect $header)
+            $ended = (Voice-Heading $head) -and (Find-Line $head '屏幕共享')
+        }
+        if (-not $ended) { throw '已点击停止共享，但未确认 Oopz 回到语音频道。' }
         Reply $true '已结束共享'
         return
     }
@@ -571,6 +685,14 @@ public static class ProjectionDesktop {
     if (-not (In-VoiceRoom $head $labels $ownControls)) { throw '没有在指定语音频道确认放映账号已入房。' }
     $stage = '打开屏幕共享'
     $share = Find-SelfShare $ownControls
+    if (-not $share) {
+        $own = Find-Line $ownControls '自由发言' -exact $true
+        if ($own) {
+            # The overlay text on the avatar can disappear in a broad OCR pass.
+            $card = Region ($own.left - 24*$layoutScale) ($own.y - 117*$layoutScale) ($own.x + 194*$layoutScale) ($own.y + 18*$layoutScale)
+            $share = Find-SelfShare @(Inspect $card)
+        }
+    }
     if (-not $share) { throw '本人头像卡片尚未显示屏幕共享入口。' }
     Click $share
     for ($attempt = 0; $attempt -lt 4; $attempt++) {

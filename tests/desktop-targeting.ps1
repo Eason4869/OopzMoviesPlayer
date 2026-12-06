@@ -3,8 +3,8 @@ $source = Get-Content (Join-Path $PSScriptRoot '../automation/oopz.ps1') -Raw -E
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-$functions = @('Compact', 'Find-Line', 'Find-VoiceRow', 'Voice-Heading', 'In-VoiceRoom', 'Find-PlayerSource', 'Find-SelfShare',
-    'Region', 'Center', 'Find-Avatar', 'Find-PlayerPreview', 'Is-SelectedOption', 'Find-SoundCheckbox')
+$functions = @('Compact', 'Find-Line', 'Find-VoiceRow', 'Voice-Heading', 'In-VoiceRoom', 'Find-PlayerSource', 'Find-SelfShare', 'Find-DomainEntry',
+    'Region', 'Center', 'Find-SidebarEdge', 'Find-Avatar', 'Find-PlayerPreview', 'Is-SelectedOption', 'Find-SoundCheckbox')
 foreach ($name in $functions) {
     $function = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
     Invoke-Expression $function.Extent.Text
@@ -61,6 +61,21 @@ if ((Find-SelfShare @($shiftedOwn,$shiftedShare)).x -ne 1165) {throw 'Share must
 if (Voice-Heading @([pscustomobject]@{key='放映厅备用';left=700;x=770;y=171})) {throw 'A different room heading must not confirm membership'}
 'PASS shifted 200% room, button and exact heading targeting'
 
+$layoutScale = 2
+$heading = [pscustomobject]@{key='搜索结果';text='搜索结果';left=570;x=620;y=384}
+$card = [pscustomobject]@{key='示例域';text='示例域';left=736;x=850;y=511}
+$background = [pscustomobject]@{key='示例域';text='示例域';left=170;x=346;y=170}
+$badge = [pscustomobject]@{id='123456789';left=1640;y=510}
+$backgroundBadge = [pscustomobject]@{id='123456789';left=243;y=236}
+if ((Find-DomainEntry @($background,$heading,$card) @($backgroundBadge,$badge) '123456789' '示例域').x -ne 850) {
+    throw 'The exact search result card must be clickable even when there is no enter button'
+}
+if (Find-DomainEntry @($background,$heading,$card) @($backgroundBadge,$badge) '123456788' '示例域') { throw 'A matching domain name cannot bypass an incorrect result ID' }
+if (Find-DomainEntry @($background,$card) @($backgroundBadge,$badge) '123456789' '示例域') { throw 'Domain navigation requires a visible search result' }
+$enter = [pscustomobject]@{key='前往域';text='前往域';left=1510;x=1550;y=538}
+if ((Find-DomainEntry @($heading,$card,$enter) @($badge) '123456789' '示例域').x -ne 1550) { throw 'Use the explicit enter control when present on the matched card' }
+'PASS domain search card, explicit entry and wrong-ID rejection'
+
 $native = $ast.Find({param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $node.Value.StartsWith('using System;')}, $true)
 if ($PSVersionTable.PSEdition -eq 'Desktop') {
     Add-Type -AssemblyName System.Drawing
@@ -89,6 +104,9 @@ foreach ($layout in @(
         $avatar = Find-Avatar $frame $search
         if ([Math]::Abs($avatar.x - $layout.avatar) -gt 1 -or [Math]::Abs($avatar.y - $layout.toolbar) -gt 1) {throw 'Avatar must follow its painted position'}
         if ([ProjectionDesktop]::SidebarEdge($frame, 150, $search.left, 4, 80) -ne $layout.divider) {throw 'Actual channel divider was not detected'}
+        $canvas.FillEllipse([Drawing.Brushes]::White, [int]($layout.divider + 22*$layoutScale), [int]($layout.toolbar - 15*$layoutScale), [int](30*$layoutScale), [int](30*$layoutScale))
+        $inRoomSearch = [pscustomobject]@{left=$layout.divider + 125*$layoutScale;y=$layout.toolbar}
+        if ([Math]::Abs((Find-Avatar $frame $inRoomSearch).x - $layout.avatar) -gt 1) {throw 'The voice panel toggle must not be mistaken for the profile avatar'}
 
         $size = [int](14*$layoutScale)
         $box = [Drawing.Rectangle]::new($layout.audio, [int]($layout.row - $size/2), $size, $size)
