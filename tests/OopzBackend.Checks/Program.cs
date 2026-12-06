@@ -26,6 +26,11 @@ if (args is ["--inspect-public", var publicProfile])
 AccountRoleChecks.Run();
 AudioPacketChecks.Run();
 
+var helpLines = ProjectionCommand.HelpText.Split('\n');
+var helpCommands = new[] { "%暂停", "%播放", "%停止", "%下一部", "%点播 片名", "%腾讯点播 片名", "%B站点播 片名", "%帮助" };
+Check(helpLines.Length == helpCommands.Length + 1 && helpLines[0] == "Oopz放映员指令" &&
+    helpLines.Skip(1).Select(line => line.Split('：')[0]).SequenceEqual(helpCommands), "one command per help line");
+
 using var signing = RSA.Create(2048);
 using var encryption = RSA.Create(2048);
 var modulus = Convert.ToBase64String(encryption.ExportParameters(false).Modulus!).TrimEnd('=').Replace('+', '-').Replace('/', '_');
@@ -55,7 +60,8 @@ using var handler = new FakeHandler(async request =>
     {
         var message = json!.RootElement.GetProperty("message");
         Check(message.GetProperty("area").GetString() == "test-area" && message.GetProperty("channel").GetString() == "test-home", "exact reply scope");
-        Check(message.GetProperty("text").GetString() == "%帮助", "unicode message body");
+        Check(message.GetProperty("text").GetString() == ProjectionCommand.HelpText &&
+            message.GetProperty("content").GetString() == ProjectionCommand.HelpText, "unicode help with line breaks in the message body");
         return Ok("{\"messageId\":\"receipt-1\"}");
     }
     return Ok("[]");
@@ -65,7 +71,7 @@ using var api = new OopzApi(client, signing.ExportPkcs8PrivateKeyPem(), modulus)
 var session = await api.Login(new("10000000000", "test-password"), "test-device", CancellationToken.None);
 Check(session.Person == "test-person", "login receipt");
 await api.Get(session, "/area/v3/info?area=test-area", CancellationToken.None);
-Check(await api.Send(session, new("test-area", "test-home"), "%帮助", CancellationToken.None) == "receipt-1", "send receipt");
+Check(await api.Send(session, new("test-area", "test-home"), ProjectionCommand.HelpText, CancellationToken.None) == "receipt-1", "send receipt");
 reject = true;
 var count = calls.Count;
 try { await api.Send(session, new("test-area", "test-home"), "%帮助", CancellationToken.None); throw new Exception("auth rejection not raised"); }

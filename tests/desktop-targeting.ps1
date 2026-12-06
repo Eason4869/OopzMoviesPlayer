@@ -1,7 +1,11 @@
 $ErrorActionPreference = 'Stop'
 $source = Get-Content (Join-Path $PSScriptRoot '../automation/oopz.ps1') -Raw -Encoding utf8
-$ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$null)
-foreach ($name in @('Compact', 'Find-Line', 'Voice-Heading', 'In-VoiceRoom', 'Find-PlayerSource', 'Find-SelfShare')) {
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$parseErrors)
+if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+$functions = @('Compact', 'Find-Line', 'Find-VoiceRow', 'Voice-Heading', 'In-VoiceRoom', 'Find-PlayerSource', 'Find-SelfShare',
+    'Region', 'Center', 'Find-Avatar', 'Find-PlayerPreview', 'Is-SelectedOption', 'Find-SoundCheckbox')
+foreach ($name in $functions) {
     $function = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
     Invoke-Expression $function.Extent.Text
 }
@@ -16,9 +20,11 @@ $line = [pscustomobject]@{
 $hit = Find-Line @($line) '屏幕共享'
 if($hit.x -ne 1450 -or $hit.left -ne 1420){throw 'Merged OCR line incorrectly targets adjacent button'}
 if(Find-Line @($line) '不存在'){throw 'Unknown label matched'}
+if(Find-Line @([pscustomobject]@{key='不给点击开始共享说明';x=436;y=300}) '开始共享'){throw 'A substring without a matching word box cannot supply a click location'}
 'PASS merged OCR button targeting'
 $settings = [pscustomobject]@{ VoiceChannel='放映厅'; BroadcastAccount='彧晟Eason' }
 $sideWidth=390
+$layoutScale=1.25
 $voice=[pscustomobject]@{y=489;left=133}
 $head=@([pscustomobject]@{key='0放映厅';left=410;x=462;y=106})
 $controls=@([pscustomobject]@{key='自由发言';text='自由发言';left=460;x=502;y=403})
@@ -38,3 +44,72 @@ $cardShare=[pscustomobject]@{key='屏幕共享';left=600;x=639;y=316}
 if ((Find-SelfShare @($controls[0],$cardShare)).x -ne 639) {throw 'Share must use own card control'}
 if (Find-SelfShare @($cardShare)) {throw 'Cannot click another card without own speaking control'}
 'PASS own avatar card share control'
+
+$sideWidth=626
+$layoutScale=2
+$scaledRoom=[pscustomobject]@{key='放映厅06/50';text='放映厅 06/50';left=225;x=408;y=796;words=@(
+    [pscustomobject]@{key='放映厅';left=225;right=310;y=796},
+    [pscustomobject]@{key='06/50';left=532;right=599;y=796}
+)}
+$similarRoom=[pscustomobject]@{key='放映厅备用';text='放映厅备用';left=225;x=320;y=701}
+$matchedVoice = Find-VoiceRow @($similarRoom,$scaledRoom) '放映厅'
+if ($matchedVoice.x -ne 268 -or $matchedVoice.y -ne 796) {throw 'Voice row must click its visible label, excluding the occupancy count and similar channel names'}
+if (Find-VoiceRow @($similarRoom) '放映厅') {throw 'A different channel must not be selected by prefix'}
+$shiftedOwn=[pscustomobject]@{key='自由发言';text='自由发言';left=1080;x=1136;y=880}
+$shiftedShare=[pscustomobject]@{key='屏幕共享';text='屏幕共享';left=1110;x=1165;y=701}
+if ((Find-SelfShare @($shiftedOwn,$shiftedShare)).x -ne 1165) {throw 'Share must follow its card when real layout distances grow'}
+if (Voice-Heading @([pscustomobject]@{key='放映厅备用';left=700;x=770;y=171})) {throw 'A different room heading must not confirm membership'}
+'PASS shifted 200% room, button and exact heading targeting'
+
+$native = $ast.Find({param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $node.Value.StartsWith('using System;')}, $true)
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    Add-Type -AssemblyName System.Drawing
+    Add-Type -TypeDefinition $native.Value -ReferencedAssemblies System.Drawing
+} else {
+    Add-Type -AssemblyName System.Drawing.Common
+    Add-Type -TypeDefinition $native.Value -ReferencedAssemblies System.Drawing.Common,System.Drawing.Primitives,System.Collections,System.Runtime
+}
+
+foreach ($layout in @(
+    @{scale=1.0; width=960; height=570; divider=286; avatar=252; toolbar=31; audio=491; row=400},
+    @{scale=1.25; width=1365; height=768; divider=387; avatar=347; toolbar=38; audio=810; row=460},
+    @{scale=2.0; width=3840; height=2160; divider=622; avatar=562; toolbar=62; audio=2072; row=1526}
+)) {
+    $layoutScale = $layout.scale
+    $windowRegion = [Drawing.Rectangle]::new(0,0,$layout.width,$layout.height)
+    $frame = [Drawing.Bitmap]::new($layout.width,$layout.height)
+    $canvas = [Drawing.Graphics]::FromImage($frame)
+    $blue = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(30, 132, 239))
+    $divider = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(32, 32, 32))
+    try {
+        $canvas.Clear([Drawing.Color]::FromArgb(18,18,18))
+        $canvas.FillRectangle($divider, $layout.divider, 0, [int]$layoutScale, $layout.height)
+        $canvas.FillEllipse([Drawing.Brushes]::White, [int]($layout.avatar - 15*$layoutScale), [int]($layout.toolbar - 15*$layoutScale), [int](30*$layoutScale), [int](30*$layoutScale))
+        $search = [pscustomobject]@{left=$layout.divider + 87*$layoutScale;y=$layout.toolbar}
+        $avatar = Find-Avatar $frame $search
+        if ([Math]::Abs($avatar.x - $layout.avatar) -gt 1 -or [Math]::Abs($avatar.y - $layout.toolbar) -gt 1) {throw 'Avatar must follow its painted position'}
+        if ([ProjectionDesktop]::SidebarEdge($frame, 150, $search.left, 4, 80) -ne $layout.divider) {throw 'Actual channel divider was not detected'}
+
+        $size = [int](14*$layoutScale)
+        $box = [Drawing.Rectangle]::new($layout.audio, [int]($layout.row - $size/2), $size, $size)
+        $sound = [pscustomobject]@{left=$box.Right + 8*$layoutScale;y=$layout.row}
+        $canvas.DrawRectangle([Drawing.Pens]::White, $box)
+        $mark = Find-SoundCheckbox $frame $sound $false
+        if (-not $mark -or [Math]::Abs($mark.x - ($box.Left + $box.Width/2)) -gt 1 -or (Find-SoundCheckbox $frame $sound $true)) {throw 'Unchecked control must be located visually and must not read as selected'}
+        $canvas.FillRectangle($blue, $box)
+        if (-not (Find-SoundCheckbox $frame $sound $true)) {throw 'The checkbox must be verified on its real painted bounds'}
+
+        $quality = [pscustomobject]@{left=$sound.left + 80;right=$sound.left + 118;y=$sound.y - 60}
+        if (Is-SelectedOption $frame $quality) {throw 'An unpainted option must not be selected'}
+        $canvas.FillRectangle($blue, [Drawing.Rectangle]::FromLTRB($quality.left-5,$quality.y-8,$quality.right+5,$quality.y+8))
+        if (-not (Is-SelectedOption $frame $quality)) {throw 'Quality selection must be read around the recognized label'}
+
+        $caption = [pscustomobject]@{x=[int]($layout.width * .35);y=$layout.row;height=12*$layoutScale}
+        $thumbnail = [Drawing.Rectangle]::new([int]($caption.x - 59*$layoutScale), [int]($caption.y - 94*$layoutScale), [int](114*$layoutScale), [int](78*$layoutScale))
+        if (Find-PlayerPreview $frame $caption) {throw 'Missing thumbnail must not supply a guessed position'}
+        $canvas.FillRectangle([Drawing.Brushes]::DarkOrange, $thumbnail)
+        $preview = Find-PlayerPreview $frame $caption
+        if (-not $preview -or -not $thumbnail.Contains($preview.x,$preview.y)) {throw 'Select the thumbnail under the live player caption'}
+    } finally { $blue.Dispose(); $divider.Dispose(); $canvas.Dispose(); $frame.Dispose() }
+}
+'PASS painted avatar, sidebar, player preview, checkbox and quality control at 100%, 125% and 200%'

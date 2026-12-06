@@ -5,7 +5,15 @@ enum CommandKind { Request, Pause, Resume, Stop, Next, Help }
 
 sealed record ProjectionCommand(CommandKind Kind, string Title = "", string? Site = null)
 {
-    public const string HelpText = "Oopz放映员指令 ｜ %暂停：暂停当前影片 ｜ %播放：继续播放 ｜ %停止：停止放映并清空队列 ｜ %下一部：跳到队列下一部 ｜ %点播 片名：使用默认来源 ｜ %腾讯点播 片名：腾讯视频 ｜ %B站点播 片名：B 站 ｜ %帮助：显示指令";
+    public const string HelpText = "Oopz放映员指令\n" +
+        "%暂停：暂停当前影片\n" +
+        "%播放：继续播放\n" +
+        "%停止：停止放映并清空队列\n" +
+        "%下一部：跳到队列下一部\n" +
+        "%点播 片名：使用默认来源\n" +
+        "%腾讯点播 片名：腾讯视频\n" +
+        "%B站点播 片名：B 站\n" +
+        "%帮助：显示指令";
 
     static readonly Regex RequestPattern = new(@"^%\s*(?:(腾\s*讯|b\s*站)\s*)?点\s*播\s*(\S.*)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 

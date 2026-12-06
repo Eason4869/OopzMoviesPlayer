@@ -4,7 +4,7 @@ Oopz 放映员是一个 Windows 放映工具。它监听指定 Oopz 文字频道
 
 ## 下载与使用
 
-`0.2.0` 使用双账号：**指令账号**在应用内后台登录，**放映账号**登录官方桌面客户端。真实频道已验证 `%帮助` 的后台收发，以及 B 站点播、播放全屏、自动进房、1080p60 共享和观众端画面声音。
+**指令账号**在应用内后台登录，**放映账号**登录官方桌面客户端。`0.2.1` 改用当前窗口中实际识别到的控件位置，并将 `%帮助` 回复调整为每个命令单独一行。
 
 1. 从 [GitHub Releases](https://github.com/Eason4869/OopzMoviesPlayer/releases) 下载 Windows x64 的 `OopzMoviesPlayer.exe`，双击运行。单文件版包含 .NET 运行时。网页功能需要 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
 2. 打开「Oopz 管理」里的「登录或切换指令账号」，输入指令账号的大陆手机号和密码。登录过程和结果显示在同一个弹窗，不打开 Oopz 网页。密码保存在当前 Windows 用户的凭据管理器，重启优先复用已保存会话；授权失效时会提示重新登录。
