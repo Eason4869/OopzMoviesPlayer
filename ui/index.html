@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'">
+  <title>Oopz放映员</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="dashboard.js" defer></script>
+</head>
+<body>
+  <aside class="rail">
+    <div class="brand"><img class="logo" src="assets/brand.png" alt=""><span>Oopz放映员</span></div>
+    <nav aria-label="主导航">
+      <button type="button" data-page="screening" aria-current="page"><span class="nav-icon icon-play" aria-hidden="true"></span>放映台</button>
+      <button type="button" data-page="oopz"><span class="nav-icon icon-rooms" aria-hidden="true"></span>Oopz 管理</button>
+      <button type="button" data-page="sources"><span class="nav-icon icon-source" aria-hidden="true"></span>视频源</button>
+      <button type="button" data-page="preferences"><span class="nav-icon icon-settings" aria-hidden="true"></span>设置</button>
+    </nav>
+    <div class="rail-foot"><span class="status-dot" id="rail-dot"></span><span id="rail-state">正在连接本机</span></div>
+  </aside>
+  <main>
+    <section id="screening" class="page" aria-labelledby="screening-title">
+      <header class="page-heading"><h1 id="screening-title">放映台</h1><button type="button" class="secondary" id="refresh">检查状态</button></header>
+      <div class="screen-grid">
+        <section class="now">
+          <div class="now-top"><span id="live-state" class="now-status">待命</span><span class="queue-count">队列 <strong id="queued">0</strong></span></div>
+          <div class="projection" aria-hidden="true"><span></span></div>
+          <div class="now-description"><h2 id="now-title">等待点播</h2><p id="service" aria-live="polite">正在检查 Oopz</p></div>
+          <button type="button" class="quiet" id="stop">结束放映</button>
+        </section>
+        <section class="route panel">
+          <h2>放映设置</h2>
+          <dl><div><dt>文字频道</dt><dd id="text-value">未配置</dd></div><div><dt>语音频道</dt><dd id="voice-value">未配置</dd></div><div><dt>默认视频源</dt><dd id="site-value">B 站</dd></div><div><dt>视频画质</dt><dd>1080p 优先</dd></div><div><dt>共享设置</dt><dd>1080p / 60 帧</dd></div></dl>
+          <button type="button" class="text-button" data-page="oopz">管理放映频道</button>
+        </section>
+      </div>
+      <section class="panel request-panel">
+        <h2>点播与预览</h2>
+        <form id="request-form">
+          <label class="sr-only" for="request">片名或视频链接</label>
+          <input id="request" name="request" type="text" placeholder="搜索片名，或粘贴视频链接" required maxlength="600" autocomplete="off">
+          <label class="sr-only" for="request-site">点播来源</label>
+          <select id="request-site"><option value="bili">B 站</option><option value="tencent">腾讯视频</option></select>
+          <button type="submit" class="primary">开始放映</button>
+          <button type="submit" class="secondary" value="preview">仅预览</button>
+        </form>
+        <p class="hint">在指定 Oopz 文字频道发送 <kbd>%点播 片名</kbd>，发送 <kbd>%帮助</kbd> 查看全部指令。</p>
+      </section>
+    </section>
+
+    <section id="oopz" class="page" aria-labelledby="oopz-title" hidden>
+      <header class="page-heading"><h1 id="oopz-title">Oopz 管理</h1><button type="button" class="primary" id="login-oopz">内置 Oopz 登录</button></header>
+      <p class="setup-note" id="setup-note" hidden>完成内置 Oopz 登录后，收起登录窗口，再选择放映域和频道。</p>
+      <form id="settings-form" class="settings-grid">
+        <section class="panel settings-panel">
+          <h2>账号与客户端</h2>
+          <p id="client-status" class="client-status"><span class="status-dot"></span><span>正在检查客户端</span></p>
+          <p id="embedded-status" class="hint">内置网页登录后可以监听频道和回复帮助。</p>
+          <label for="account">放映账号</label><input id="account" name="account" maxlength="60" placeholder="Oopz 显示名称">
+          <label for="clientPath">客户端路径</label><div class="path-row"><input id="clientPath" name="clientPath" placeholder="自动查找 Oopz 安装目录"><button class="secondary" type="button" id="choose-client">浏览</button></div>
+          <div class="client-actions" aria-label="客户端控制"><button type="button" class="secondary" id="open-client">启动或恢复</button><button type="button" class="secondary" id="minimize-client">最小化</button><button type="button" class="secondary" id="close-client">关闭窗口</button><button type="button" class="secondary danger" id="quit-client">退出客户端</button></div>
+        </section>
+        <section class="panel settings-panel">
+          <h2>默认频道</h2>
+          <label for="domain">Oopz 域</label><div class="path-row"><select id="domain" name="domain" required><option value="">选择已识别的域</option></select><button type="button" id="discover-rooms" class="secondary">刷新列表</button></div>
+          <p class="hint" id="directory-status" aria-live="polite">登录后识别当前打开的域和频道。</p>
+          <div class="fields"><div><label for="textChannel">文字频道</label><select id="textChannel" name="textChannel" required><option value="">请选择文字频道</option></select></div><div><label for="voiceChannel">语音频道</label><select id="voiceChannel" name="voiceChannel" required><option value="">请选择语音频道</option></select></div></div>
+          <label for="listener-source">点播监听来源</label><select id="listener-source"><option value="web">内置 Oopz 网页</option><option value="desktop">Oopz 桌面窗口（兼容）</option></select>
+          <label class="toggle"><input type="checkbox" name="autoStart" id="autoStart"><span>启动后自动监听点播</span></label>
+        </section>
+        <section class="panel sharing-settings">
+          <h2>屏幕共享</h2>
+          <dl><div><dt>共享来源</dt><dd>放映员播放器</dd></div><div><dt>分辨率</dt><dd>1080p</dd></div><div><dt>帧率</dt><dd>60 帧</dd></div><div><dt>音频</dt><dd>共享程序声音</dd></div></dl>
+        </section>
+        <div class="form-footer"><button class="primary" type="submit">保存设置</button></div>
+      </form>
+    </section>
+
+    <section id="sources" class="page" aria-labelledby="sources-title" hidden>
+      <header class="page-heading"><h1 id="sources-title">视频源</h1></header>
+      <div class="sources-grid">
+        <section class="panel source-card"><img class="site-glyph bili" src="assets/bilibili.png" alt=""><div><h2>B 站</h2><p>使用 B 站网页账号</p></div><button type="button" class="secondary" data-login="bili">打开登录</button></section>
+        <section class="panel source-card"><img class="site-glyph tencent" src="assets/tencent.png" alt=""><div><h2>腾讯视频</h2><p>使用腾讯视频网页账号</p></div><button type="button" class="secondary" data-login="tencent">打开登录</button></section>
+      </div>
+      <section class="panel source-default"><h2>默认播放设置</h2><form id="source-form"><label for="default-site">默认视频源</label><select id="default-site"><option value="bili">B 站</option><option value="tencent">腾讯视频</option></select><button class="primary" type="submit">保存默认视频源</button></form><p class="hint">优先使用 1080p。最高可播画质低于 1080p 时，使用最高可用画质。</p></section>
+    </section>
+    <section id="preferences" class="page" aria-labelledby="preferences-title" hidden>
+      <header class="page-heading"><h1 id="preferences-title">设置</h1></header>
+      <form id="app-settings-form">
+        <section class="panel app-settings">
+          <h2>启动与托盘</h2>
+          <label class="setting-row" for="start-with-windows"><span><strong>Windows 登录后自动启动</strong><small>使用当前 Windows 用户的登录会话运行。</small></span><input type="checkbox" id="start-with-windows"></label>
+          <label class="setting-row" for="start-in-tray"><span><strong>启动时自动隐藏到托盘</strong><small>双击托盘图标可打开主界面。</small></span><input type="checkbox" id="start-in-tray"></label>
+        </section>
+        <fieldset class="panel app-settings end-settings">
+          <legend>点播结束后</legend>
+          <label class="setting-row" for="end-stop"><span><strong>停止播放</strong><small>当前视频结束后关闭播放器并结束共享。</small></span><input type="radio" name="end-behavior" id="end-stop" value="stop" checked></label>
+          <label class="setting-row" for="end-continue"><span><strong>继续自动播放</strong><small>保留 B 站播放器和共享，由网页继续播放推荐内容。</small></span><input type="radio" name="end-behavior" id="end-continue" value="continue"></label>
+        </fieldset>
+        <div class="form-footer app-footer"><button class="primary" type="submit">保存应用设置</button></div>
+      </form>
+      <section class="panel app-settings about-panel" aria-labelledby="about-title">
+        <h2 id="about-title">关于</h2>
+        <dl><div><dt>作者</dt><dd>彧晟Eason</dd></div><div><dt>GitHub 仓库</dt><dd><a href="https://github.com/Eason4869/OopzMoviesPlayer" target="_blank" rel="noopener noreferrer">OopzMoviesPlayer</a></dd></div></dl>
+      </section>
+    </section>
+    <div id="notice" class="notice" role="status" hidden></div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,160 @@
+const bridge = window.chrome?.webview;
+const byId = id => document.getElementById(id);
+const send = (action, data = {}) => bridge?.postMessage({ action, ...data });
+let settings;
+let noticeTimer;
+let receivedSettings = false;
+let domains = [];
+
+function navigate(page) {
+  for (const panel of document.querySelectorAll('.page')) panel.hidden = panel.id !== page;
+  for (const link of document.querySelectorAll('nav [data-page]')) {
+    if (link.dataset.page === page) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  }
+  byId(page + '-title').setAttribute('tabindex', '-1');
+  byId(page + '-title').focus();
+}
+
+document.addEventListener('click', event => {
+  const page = event.target.closest('[data-page]');
+  if (page) {
+    navigate(page.dataset.page);
+    if (page.dataset.page === 'oopz') requestDirectory();
+  }
+  const login = event.target.closest('[data-login]');
+  if (login) send('login', { site: login.dataset.login });
+});
+
+byId('refresh').onclick = () => send('refresh');
+byId('open-client').onclick = () => send('open-client');
+byId('login-oopz').onclick = () => send('login-oopz');
+byId('discover-rooms').onclick = requestDirectory;
+byId('domain').onchange = () => updateChannels(byId('domain').value);
+byId('choose-client').onclick = () => send('choose-client');
+byId('stop').onclick = () => send('stop');
+for (const action of ['minimize-client', 'close-client', 'quit-client']) byId(action).onclick = () => send(action);
+byId('request-form').onsubmit = event => {
+  event.preventDefault();
+  send('play', { request: byId('request').value, site: byId('request-site').value, mode: event.submitter?.value || 'broadcast' });
+};
+byId('settings-form').onsubmit = event => {
+  event.preventDefault();
+  const form = Object.fromEntries(new FormData(event.target));
+  const domainLabel = domains.find(domain => domain.id === form.domain)?.name || (form.domain === settings.domain ? settings.domainLabel : '');
+  send('save', { settings: { ...settings, ...form, domainLabel, autoStart: byId('autoStart').checked, embeddedListening: byId('listener-source').value === 'web' } });
+};
+byId('source-form').onsubmit = event => {
+  event.preventDefault();
+  send('save-source', { site: byId('default-site').value });
+};
+byId('app-settings-form').onsubmit = event => {
+  event.preventDefault();
+  send('save-app', { startWithWindows: byId('start-with-windows').checked, startInTray: byId('start-in-tray').checked, continueBilibili: byId('end-continue').checked });
+};
+
+function updateSettings({ settings: values, configured, startupEnabled }) {
+  settings = values;
+  for (const field of ['account', 'clientPath']) byId(field).value = values[field];
+  updateDirectory(values.domain);
+  byId('autoStart').checked = values.autoStart;
+  byId('listener-source').value = values.embeddedListening ? 'web' : 'desktop';
+  byId('default-site').value = byId('request-site').value = values.site;
+  byId('text-value').textContent = values.textChannel || '未配置';
+  byId('voice-value').textContent = values.voiceChannel || '未配置';
+  byId('site-value').textContent = values.site === 'tencent' ? '腾讯视频' : 'B 站';
+  byId('setup-note').hidden = configured;
+  byId('start-with-windows').checked = startupEnabled;
+  byId('start-in-tray').checked = values.startInTray;
+  byId(values.continueBilibili ? 'end-continue' : 'end-stop').checked = true;
+  if (!receivedSettings && !configured) {
+    navigate('oopz');
+    byId('domain').focus();
+  }
+  if (!receivedSettings) requestDirectory();
+  receivedSettings = true;
+}
+
+function requestDirectory() {
+  byId('directory-status').textContent = '正在识别域和频道…';
+  send('discover-rooms');
+}
+
+function setOptions(id, placeholder, entries, value) {
+  const select = byId(id);
+  select.replaceChildren(new Option(placeholder, ''));
+  const unique = new Set();
+  for (const [entry, label] of entries) {
+    if (!entry || unique.has(entry)) continue;
+    unique.add(entry);
+    select.add(new Option(label, entry));
+  }
+  select.value = unique.has(value) ? value : '';
+}
+
+function updateDirectory(keepDomain = byId('domain').value, keepChannels = false) {
+  const entries = domains.map(domain => [domain.id, domain.name === domain.id ? domain.id : domain.name + '（' + domain.id + '）']);
+  if (settings?.domain && !domains.some(domain => domain.id === settings.domain)) {
+    entries.push([settings.domain, (settings.domainLabel || settings.domain) + '（已保存）']);
+  }
+  setOptions('domain', '选择已识别的域', entries, keepDomain);
+  updateChannels(byId('domain').value, keepChannels);
+}
+
+function updateChannels(domainId, keep = false) {
+  const active = domains.find(domain => domain.id === domainId);
+  const saved = settings?.domain === domainId ? settings : null;
+  const texts = [...(active?.textChannels || []), saved?.textChannel].filter(Boolean);
+  const voices = [...(active?.voiceChannels || []), saved?.voiceChannel].filter(Boolean);
+  setOptions('textChannel', '请选择文字频道', texts.map(item => [item, item]), keep ? byId('textChannel').value : saved?.textChannel);
+  setOptions('voiceChannel', '请选择语音频道', voices.map(item => [item, item]), keep ? byId('voiceChannel').value : saved?.voiceChannel);
+}
+
+function updateStatus(values) {
+  byId('rail-state').textContent = values.client ? 'Oopz 已运行' : 'Oopz 未运行';
+  byId('rail-dot').classList.toggle('is-on', values.client);
+  const label = byId('client-status');
+  label.lastElementChild.textContent = values.client ? '客户端正在运行' : '客户端未运行';
+  label.firstElementChild.classList.toggle('is-on', values.client);
+  byId('embedded-status').textContent = values.embeddedReady ? '内置 Oopz 网页正在监听' : '请在内置 Oopz 网页登录，以启用帮助回复';
+  byId('minimize-client').disabled = !values.window;
+  byId('close-client').disabled = !values.window;
+  byId('quit-client').disabled = !values.client;
+  byId('clientPath').placeholder = values.path || '自动查找 Oopz 安装目录';
+  byId('service').textContent = values.service;
+  byId('now-title').textContent = values.nowPlaying || '等待点播';
+  byId('live-state').textContent = values.paused ? '已暂停' : values.broadcast ? '共享中' : values.busy ? '正在准备' : '待命';
+  byId('live-state').classList.toggle('is-on', values.broadcast);
+  byId('queued').textContent = values.queued;
+  byId('stop').disabled = !values.broadcast && !values.nowPlaying && !values.busy && !values.queued;
+}
+
+function notify(text, error) {
+  const notice = byId('notice');
+  notice.textContent = text;
+  notice.hidden = false;
+  notice.classList.toggle('error', error);
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { notice.hidden = true; }, error ? 8200 : 3900);
+}
+
+bridge?.addEventListener('message', ({ data }) => {
+  if (data.type === 'settings') updateSettings(data.value);
+  if (data.type === 'status') updateStatus(data.value);
+  if (data.type === 'path') byId('clientPath').value = data.value;
+  if (data.type === 'directory') {
+    for (const found of data.value.domains || []) {
+      const old = domains.findIndex(domain => domain.id === found.id);
+      if (old < 0) domains.push(found);
+      else {
+        found.textChannels = [...new Set([...domains[old].textChannels, ...found.textChannels])];
+        found.voiceChannels = [...new Set([...domains[old].voiceChannels, ...found.voiceChannels])];
+        domains[old] = found;
+      }
+    }
+    byId('directory-status').textContent = data.value.message;
+    updateDirectory(byId('domain').value, true);
+  }
+  if (data.type === 'error' || data.type === 'notice') notify(data.value, data.type === 'error');
+});
+send('init');
