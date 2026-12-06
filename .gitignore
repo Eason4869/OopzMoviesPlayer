@@ -4,3 +4,5 @@ publish/
 .vs/
 *.user
 *.suo
+verification/*build/
+verification/audio-probe-r2/

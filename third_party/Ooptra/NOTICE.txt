@@ -1,0 +1,5 @@
+Protocol and compatibility material adapted from Eason4869/Ooptra, MIT License.
+Source commit: 079b2b756911b0dff684e2944c28add736f2952d
+Components: auth/api_password_login.py, auth/headers.py, auth/signer.py, auth/ids.py, auth/_builtin_login_bundle.py, client/ws.py, services/message.py and services/area.py.
+Original bundle SHA256: 3a4bae4e5289747ddc2fc4b67601ee540f841317753193319e335b3b85730174
+No user credentials or account sessions are included. This is an unofficial compatibility implementation.

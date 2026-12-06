@@ -98,7 +98,11 @@ public static class ProjectionDesktop {
                 if (-not $words.Count) { continue }
                 $first = $words[0].BoundingRect
                 $last = $words[-1].BoundingRect
-                [pscustomobject]@{ text = $line.Text; key = Compact $line.Text; left = [int]($region.X + $first.X / $scale); x = [int]($region.X + ($first.X + $last.X + $last.Width) / (2 * $scale)); y = [int]($region.Y + ($first.Y + $first.Height/2) / $scale) }
+                $segments = @($words | ForEach-Object {
+                    $r = $_.BoundingRect
+                    [pscustomobject]@{ key = Compact $_.Text; left = ($region.X + $r.X / $scale); right = ($region.X + ($r.X + $r.Width) / $scale); y = ($region.Y + ($r.Y + $r.Height/2) / $scale) }
+                })
+                [pscustomobject]@{ text = $line.Text; key = Compact $line.Text; words = $segments; left = [int]($region.X + $first.X / $scale); x = [int]($region.X + ($first.X + $last.X + $last.Width) / (2 * $scale)); y = [int]($region.Y + ($first.Y + $first.Height/2) / $scale) }
             }
         } finally { $full.Dispose(); $bitmap.Dispose(); if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) } }
     }
@@ -108,13 +112,46 @@ public static class ProjectionDesktop {
         try { @(Read-Frame $frame $region) } finally { $frame.Dispose() }
     }
 
+    function Inspect-BlueLabel([Drawing.Rectangle]$region) {
+        $frame = Get-Frame
+        $crop = $frame.Clone($region, $frame.PixelFormat)
+        try {
+            # White text on Oopz's selected blue button is often omitted by Windows OCR.
+            for ($x = 0; $x -lt $crop.Width; $x++) {
+                for ($y = 0; $y -lt $crop.Height; $y++) {
+                    $p = $crop.GetPixel($x, $y)
+                    $ink = $p.R -gt 145 -and $p.G -gt 180 -and $p.B -gt 210
+                    $crop.SetPixel($x, $y, $(if ($ink) {[Drawing.Color]::Black} else {[Drawing.Color]::White}))
+                }
+            }
+            foreach ($line in @(Read-Frame $crop ([Drawing.Rectangle]::new(0,0,$crop.Width,$crop.Height)))) {
+                $line.left += $region.X; $line.x += $region.X; $line.y += $region.Y
+                foreach ($word in $line.words) {$word.left += $region.X; $word.right += $region.X; $word.y += $region.Y}
+                $line
+            }
+        } finally {$crop.Dispose(); $frame.Dispose()}
+    }
+
     function Find-Line($lines, [string]$needle, [bool]$exact = $false) {
         $key = Compact $needle
         if (-not $key) { return $null }
-        $lines | Where-Object { if ($exact) { $_.key -eq $key } else { $_.key.Contains($key) } } | Select-Object -First 1
+        $line = $lines | Where-Object { if ($exact) { $_.key -eq $key } else { $_.key.Contains($key) } } | Select-Object -First 1
+        if (-not $line) { return $null }
+        # OCR may merge adjacent buttons. Locate the matching words, not the entire line's centre.
+        for ($start = 0; $start -lt $line.words.Count; $start++) {
+            $joined = ''
+            for ($end = $start; $end -lt $line.words.Count; $end++) {
+                $joined += $line.words[$end].key
+                if ($joined -eq $key) {
+                    return [pscustomobject]@{ key = $key; text = $needle; left = [int]$line.words[$start].left; x = [int](($line.words[$start].left + $line.words[$end].right)/2); y = [int]$line.words[$start].y }
+                }
+                if ($joined.Length -ge $key.Length) { break }
+            }
+        }
+        return $line
     }
 
-    function Click($where, [int]$dx = 0, [int]$dy = 0) {
+    function Click($where, [int]$dx = 0, [int]$dy = 0, [switch]$Twice) {
         if (-not $where) { throw '没有找到要操作的 Oopz 控件。' }
         $point = [ProjectionDesktop+Pt]::new()
         $point.X = $bounds.Left + $where.x + $dx
@@ -131,10 +168,67 @@ public static class ProjectionDesktop {
             if (-not [ProjectionDesktop]::SetPhysicalCursorPos($point.X, $point.Y)) { throw 'Windows 没有接受 Oopz 控件位置。' }
             [ProjectionDesktop]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
             [ProjectionDesktop]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+            if ($Twice) {
+                Start-Sleep -Milliseconds 70
+                [ProjectionDesktop]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+                [ProjectionDesktop]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+            }
             Start-Sleep -Milliseconds 300
         } finally {
             if ($raised) { [void][ProjectionDesktop]::SetWindowPos($handle, [IntPtr](-2), 0, 0, 0, 0, 0x13) }
             if ($dpi -ne [IntPtr]::Zero) { [void][ProjectionDesktop]::SetThreadDpiAwarenessContext($dpi) }
+        }
+    }
+
+    function Find-PlayerSource($lines) {
+        foreach ($line in $lines) {
+            for ($start = 0; $start -lt $line.words.Count; $start++) {
+                $joined = ''
+                for ($end = $start; $end -lt $line.words.Count; $end++) {
+                    $joined += ($line.words[$end].key -replace '[·•.・]', '')
+                    if ($joined -eq 'oopz放映员播放器') {
+                        return [pscustomobject]@{left=[int]$line.words[$start].left;x=[int](($line.words[$start].left+$line.words[$end].right)/2);y=[int]$line.words[$start].y}
+                    }
+                    if ($joined.Length -gt 10) {break}
+                }
+            }
+            if (($line.key -replace '[·•.・]', '') -eq 'oopz放映员播放器') {return $line}
+        }
+        return $null
+    }
+
+    $identityVerified = $false
+    if ($context.action -in @('identity','share')) {
+        $stage = '核验放映账号'
+        if ($context.action -eq 'share' -and -not $settings.BroadcastAccountId) {throw '请先在 Oopz 管理中识别并绑定客户端放映账号。'}
+        $openDialog = @(Inspect ([Drawing.Rectangle]::new(300,260,[Math]::Min(1040,$width-300),[Math]::Min(720,$height-260))))
+        if (Find-Line $openDialog '开始共享') {Click ([pscustomobject]@{x=[int](($width+1016)/2)-40;y=[int](($height-710)/2)+31})}
+        $profileOpened = $false
+        try {
+            $profileHead = @(Inspect ([Drawing.Rectangle]::new(340,75,420,70)))
+            if (-not (Find-Line $profileHead '账号设置')) {Click ([pscustomobject]@{x=347;y=38}); Start-Sleep -Milliseconds 250}
+            $profileHead = @(Inspect ([Drawing.Rectangle]::new(340,75,420,70)))
+            if (-not (Find-Line $profileHead '账号设置')) {throw '未打开客户端自己的账号设置，不能确认放映账号身份。'}
+            $profileOpened = $true
+            $profile = @(Inspect ([Drawing.Rectangle]::new(735,200,[Math]::Min(340,$width-735),215)))
+            $copy = Find-Line $profile '复制ID'
+            if (-not $copy) {throw '未识别到客户端账号 ID 的复制按钮。'}
+            Add-Type -AssemblyName System.Windows.Forms
+            $prior = [Windows.Forms.Clipboard]::GetDataObject()
+            try {
+                [Windows.Forms.Clipboard]::Clear()
+                Click $copy
+                $accountId = [Windows.Forms.Clipboard]::GetText().Trim()
+                if ($accountId -notmatch '^\d{4,20}$') {throw '未能读取客户端账号 ID。'}
+            } finally {
+                if ($prior) {[Windows.Forms.Clipboard]::SetDataObject($prior,$true)}else{[Windows.Forms.Clipboard]::Clear()}
+            }
+            if ($context.action -eq 'share' -and $accountId -ne $settings.BroadcastAccountId) {throw '当前客户端账号与绑定的放映账号不同，未进行共享。'}
+            $identityVerified = $true
+        } finally {if ($profileOpened) {Click ([pscustomobject]@{x=126;y=101}); Start-Sleep -Milliseconds 250}}
+        if ($context.action -eq 'identity') {
+            @{ok=$true;message='已识别当前客户端放映账号';commands=@();accountId=$accountId} | ConvertTo-Json -Compress
+            return
         }
     }
 
@@ -239,7 +333,15 @@ public static class ProjectionDesktop {
 
     if (-not $voice) { throw ('未找到语音频道 ' + $settings.VoiceChannel + '。') }
     $header = [Drawing.Rectangle]::new($sideWidth, 65, [Math]::Min(2000, $width - $sideWidth), 78)
-    $dialog = [Drawing.Rectangle]::new([Math]::Max(0, [int](($width - 1150)/2)), [Math]::Max(60, [int](($height - 835)/2)), [Math]::Min(1150, $width), [Math]::Min(800, $height - [Math]::Max(60, [int](($height - 835)/2))))
+    $dialog = [Drawing.Rectangle]::new([int](($width - 1016)/2), [int](($height - 710)/2), 1016, 710)
+    function Read-ShareOptions {
+        $frame = Get-Frame
+        try {
+            # Separate thumbnail captions from settings so OCR cannot merge columns.
+            @(Read-Frame $frame ([Drawing.Rectangle]::new($dialog.X+20,$dialog.Y+140,616,500)))
+            @(Read-Frame $frame ([Drawing.Rectangle]::new($dialog.X+650,$dialog.Y+140,345,555)))
+        } finally {$frame.Dispose()}
+    }
     if ($context.action -eq 'stop') {
         $preview = @(Inspect $body)
         if (-not ((Find-Line $preview '发起端') -or (Find-Line $preview '停止共享') -or (Find-Line $preview '结束共享'))) { throw '未能确认当前共享属于放映账号。' }
@@ -255,33 +357,53 @@ public static class ProjectionDesktop {
     if ($context.action -ne 'share' -or -not [ProjectionDesktop]::IsWindow([IntPtr]$context.player)) { throw '独立播放器窗口尚未就绪。' }
     $stage = '进入语音频道'
     $head = @(Inspect $header)
-    function In-VoiceRoom($lines, $sidebar) {
+    function In-VoiceRoom($lines, $sidebar, $ownControls = @()) {
+        if (-not $identityVerified) { return $false }
         if (-not (Voice-Heading $lines)) { return $false }
-        if (-not $settings.Account) { return $true }
-        $account = Find-Line $sidebar $settings.Account -exact $true
-        return $account -and $account.y -gt $voice.y -and $account.left -gt ($voice.left + 9)
+        $account = Find-Line $sidebar $settings.BroadcastAccount -exact $true
+        if ($account -and $account.y -gt $voice.y -and $account.left -gt ($voice.left + 9)) { return $true }
+        # Oopz renders this speaking-mode control only on the current user's card.
+        # Coloured display names can be unreadable to OCR even after a successful join.
+        return [bool](Find-Line $ownControls '自由发言' -exact $true)
     }
-    if (-not (In-VoiceRoom $head $labels)) {
-        Click $voice
+    function Find-SelfShare($lines) {
+        $own = Find-Line $lines '自由发言' -exact $true
+        if (-not $own) { return $null }
+        $near = @($lines | Where-Object { $_.y -lt $own.y -and $_.y -gt ($own.y - 140) -and [Math]::Abs($_.x - $own.x) -lt 210 })
+        $entry = Find-Line $near '屏幕共享'
+        if (-not $entry) { $entry = Find-Line $near '分享屏幕' }
+        return $entry
+    }
+    $selfCard = [Drawing.Rectangle]::new($sideWidth, 300, [Math]::Min(430, $width - $sideWidth), [Math]::Min(190, $height - 300))
+    $ownControls = @(Inspect $selfCard)
+    if (-not (In-VoiceRoom $head $labels $ownControls)) {
+        Click $voice -Twice
         Start-Sleep -Milliseconds 950
         $head = @(Inspect $header)
         $labels = @(Inspect $labelArea)
-        if (-not (In-VoiceRoom $head $labels)) {
-            Click $voice
+        $ownControls = @(Inspect $selfCard)
+        if (-not (In-VoiceRoom $head $labels $ownControls)) {
+            Click $voice -Twice
             Start-Sleep -Milliseconds 700
             $head = @(Inspect $header)
             $labels = @(Inspect $labelArea)
+            $ownControls = @(Inspect $selfCard)
         }
     }
-    if (-not (In-VoiceRoom $head $labels)) { throw '没有在指定语音频道确认放映账号已入房。' }
+    if (-not (In-VoiceRoom $head $labels $ownControls)) { throw '没有在指定语音频道确认放映账号已入房。' }
     $stage = '打开屏幕共享'
-    $share = Find-Line $head '屏幕共享'
-    if (-not $share) { throw '目标语音频道未显示屏幕共享入口。' }
+    $share = Find-SelfShare $ownControls
+    if (-not $share) { throw '本人头像卡片尚未显示屏幕共享入口。' }
     Click $share
-    Start-Sleep -Milliseconds 420
-    $options = @(Inspect $dialog)
-    $source = $options | Where-Object { $_.key -match 'oopz.*放映员.*播放|oopz.*放映员.*器' } | Select-Object -First 1
-    if (-not ($source -and (Find-Line $options '开始共享') -and (Find-Line $options '共享该程序的声音'))) { throw '共享列表尚未识别到独立播放器和程序声音设置。' }
+    for ($attempt = 0; $attempt -lt 4; $attempt++) {
+        Start-Sleep -Milliseconds 180
+        $options = @(Read-ShareOptions)
+        $source = Find-PlayerSource $options
+        if ($source -and (Find-Line $options '开始共享') -and (Find-Line $options '共享该程序的声音')) {break}
+    }
+    if (-not $source) { throw '共享列表尚未识别到 Oopz放映员 · 播放器。' }
+    if (-not (Find-Line $options '开始共享')) { throw '共享选择框尚未识别到开始共享按钮。' }
+    if (-not (Find-Line $options '共享该程序的声音')) { throw '共享选择框尚未识别到程序声音设置。' }
     Click $source 0 -49
     $frame = Get-Frame
     try {
@@ -297,12 +419,23 @@ public static class ProjectionDesktop {
         if (-not $selected) { throw '尚未确认放映员播放器的共享选框。' }
     } finally { $frame.Dispose() }
     $stage = '确认播放器与 1080p60'
-    $options = @(Inspect $dialog)
+    $options = @(Read-ShareOptions)
     $size = Find-Line $options '1080p'
     $fps = Find-Line $options '60帧'
+    if (-not $fps -and $size) {
+        $lowSize = Find-Line $options '720p'
+        $lowFps = Find-Line $options '15帧'
+        if ($lowSize -and $lowFps) {
+            $step = $size.x - $lowSize.x
+            if ($step -gt 80 -and $step -lt 130) {
+                $candidate = [Drawing.Rectangle]::new([int]($lowFps.x + 2*$step - 35), [int]($lowFps.y - 17), 70, 34)
+                $fps = Find-Line @(Inspect-BlueLabel $candidate) '60帧'
+            }
+        }
+    }
     if (-not ($size -and $fps)) { throw '当前 Oopz 设置未显示 1080p60。' }
     Click $size; Click $fps
-    $options = @(Inspect $dialog)
+    $options = @(Read-ShareOptions)
     $sound = Find-Line $options '共享该程序的声音'
     $start = Find-Line $options '开始共享'
     if (-not ($sound -and $start)) { throw '未确认程序声音设置与开始按钮。' }

@@ -3,10 +3,18 @@ using System.Text.Json.Serialization;
 
 sealed record AppSettings
 {
-    public string Account { get; init; } = "";
+    string? broadcastAccount;
+    string? legacyAccount;
+    public string BroadcastAccount { get => broadcastAccount ?? legacyAccount ?? ""; init => broadcastAccount = value; }
+    public string BroadcastAccountId { get; init; } = "";
+    // Read pre-dual-account profiles; write only the explicit B role.
+    [JsonPropertyName("Account"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LegacyAccount { get => null; init => legacyAccount = value; }
     public string Domain { get; init; } = "";
     public string DomainLabel { get; init; } = "";
     public string TextChannel { get; init; } = "";
+    public string AreaId { get; init; } = "";
+    public string TextChannelId { get; init; } = "";
     public string VoiceChannel { get; init; } = "";
     public string ClientPath { get; init; } = "";
     public string Site { get; init; } = "bili";
@@ -14,7 +22,9 @@ sealed record AppSettings
     public bool StartWithWindows { get; init; }
     public bool StartInTray { get; init; }
     public bool ContinueBilibili { get; init; }
-    public bool EmbeddedListening { get; init; } = true;
+    [JsonIgnore]
+    public OopzChatAddress? ChatAddress => OopzChatAddress.IsIdentifier(AreaId ?? "") && OopzChatAddress.IsIdentifier(TextChannelId ?? "")
+        ? new(AreaId!, TextChannelId!) : null;
 
     [JsonIgnore]
     public bool Configured => !string.IsNullOrWhiteSpace(Domain) && Domain.Length <= 24 && Domain.All(char.IsAsciiDigit) &&
@@ -22,7 +32,10 @@ sealed record AppSettings
 
     public AppSettings Validate(bool requireChannel = true)
     {
-        var next = this with { Account = Account?.Trim() ?? "", Domain = Domain?.Trim() ?? "", DomainLabel = DomainLabel?.Trim() ?? "", TextChannel = TextChannel?.Trim() ?? "", VoiceChannel = VoiceChannel?.Trim() ?? "", ClientPath = ClientPath?.Trim() ?? "" };
+        var next = this with { BroadcastAccount = BroadcastAccount.Trim(), Domain = Domain?.Trim() ?? "", DomainLabel = DomainLabel?.Trim() ?? "", TextChannel = TextChannel?.Trim() ?? "", VoiceChannel = VoiceChannel?.Trim() ?? "", ClientPath = ClientPath?.Trim() ?? "" };
+        if (next.BroadcastAccount.Length > 60) throw new InvalidOperationException("放映账号 的显示名称过长。");
+        if (!string.IsNullOrEmpty(next.BroadcastAccountId) && (next.BroadcastAccountId.Length is < 4 or > 20 || !next.BroadcastAccountId.All(char.IsAsciiDigit)))
+            throw new InvalidOperationException("放映账号 的 ID 无效，请重新识别客户端账号。");
         if ((requireChannel || next.Domain.Length > 0 || next.TextChannel.Length > 0 || next.VoiceChannel.Length > 0) && !next.Configured)
             throw new InvalidOperationException("请从下拉列表选择 Oopz 域、文字频道和语音频道。");
         if (Site is not ("bili" or "tencent")) throw new InvalidOperationException("请选择支持的视频源。");
@@ -62,7 +75,6 @@ sealed record Site(string Key, string Name, string Home)
 {
     public static Site Bili { get; } = new("bili", "B 站", "https://www.bilibili.com/");
     public static Site Tencent { get; } = new("tencent", "腾讯视频", "https://v.qq.com/");
-    public static Site OopzWeb { get; } = new("oopz", "Oopz", "https://web.oopz.cn/");
     public static Site FromKey(string key) => key == Tencent.Key ? Tencent : Bili;
     public static bool On(string host, string domain) => host.Equals(domain, StringComparison.OrdinalIgnoreCase) || host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase);
 
@@ -85,6 +97,6 @@ sealed record Site(string Key, string Name, string Home)
     }
 
     public bool Allows(Uri address, bool login) => address.Scheme == "https" && address.IsDefaultPort && address.UserInfo.Length == 0 &&
-        (this == Bili ? On(address.Host, "bilibili.com") : this == OopzWeb ? On(address.Host, "oopz.cn") :
+        (this == Bili ? On(address.Host, "bilibili.com") :
             address.Host == "v.qq.com" || login && (On(address.Host, "qq.com") || On(address.Host, "weixin.com")));
 }

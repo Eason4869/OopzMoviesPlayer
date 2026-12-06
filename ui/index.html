@@ -50,23 +50,32 @@
     </section>
 
     <section id="oopz" class="page" aria-labelledby="oopz-title" hidden>
-      <header class="page-heading"><h1 id="oopz-title">Oopz 管理</h1><button type="button" class="primary" id="login-oopz">内置 Oopz 登录</button></header>
-      <p class="setup-note" id="setup-note" hidden>完成内置 Oopz 登录后，收起登录窗口，再选择放映域和频道。</p>
+      <header class="page-heading"><h1 id="oopz-title">Oopz 管理</h1><span class="hint">双账号协作放映</span></header>
+      <p class="setup-note" id="setup-note" hidden>先登录指令账号，再选择双方都已加入的域和放映频道。</p>
       <form id="settings-form" class="settings-grid">
         <section class="panel settings-panel">
-          <h2>账号与客户端</h2>
+          <h2>指令账号</h2>
+          <p class="hint role-description">接收点播、管理队列，向文字频道回复帮助。</p>
+          <p id="command-status" class="client-status" role="status"><span class="status-dot"></span><span>等待后台登录</span></p>
+          <dl class="account-identity"><dt>账号 ID</dt><dd id="command-account">尚未登录</dd></dl>
+          <p id="embedded-status" class="hint">登录后自动识别域和频道。</p>
+          <div class="client-actions"><button type="button" class="primary" id="login-oopz">登录或切换指令账号</button></div>
+          <p class="hint role-description">两个角色须使用不同的 Oopz 账号。指令账号无需打开桌面客户端。</p>
+        </section>
+        <section class="panel settings-panel">
+          <h2>放映账号</h2>
+          <p class="hint role-description">通过 Oopz 客户端进房，共享播放器画面和声音。</p>
           <p id="client-status" class="client-status"><span class="status-dot"></span><span>正在检查客户端</span></p>
-          <p id="embedded-status" class="hint">内置网页登录后可以监听频道和回复帮助。</p>
-          <label for="account">放映账号</label><input id="account" name="account" maxlength="60" placeholder="Oopz 显示名称">
+          <label for="broadcastAccount">放映账号显示名称（备注）</label><input id="broadcastAccount" name="broadcastAccount" maxlength="60" placeholder="例如：放映账号">
+          <label for="broadcastAccountId">放映账号 ID</label><div class="path-row"><input id="broadcastAccountId" readonly placeholder="从客户端账号设置中自动识别"><button type="button" class="secondary" id="identify-b">识别客户端账号</button></div>
           <label for="clientPath">客户端路径</label><div class="path-row"><input id="clientPath" name="clientPath" placeholder="自动查找 Oopz 安装目录"><button class="secondary" type="button" id="choose-client">浏览</button></div>
           <div class="client-actions" aria-label="客户端控制"><button type="button" class="secondary" id="open-client">启动或恢复</button><button type="button" class="secondary" id="minimize-client">最小化</button><button type="button" class="secondary" id="close-client">关闭窗口</button><button type="button" class="secondary danger" id="quit-client">退出客户端</button></div>
         </section>
-        <section class="panel settings-panel">
-          <h2>默认频道</h2>
+        <section class="panel settings-panel channel-routing">
+          <h2>放映频道</h2>
           <label for="domain">Oopz 域</label><div class="path-row"><select id="domain" name="domain" required><option value="">选择已识别的域</option></select><button type="button" id="discover-rooms" class="secondary">刷新列表</button></div>
-          <p class="hint" id="directory-status" aria-live="polite">登录后识别当前打开的域和频道。</p>
-          <div class="fields"><div><label for="textChannel">文字频道</label><select id="textChannel" name="textChannel" required><option value="">请选择文字频道</option></select></div><div><label for="voiceChannel">语音频道</label><select id="voiceChannel" name="voiceChannel" required><option value="">请选择语音频道</option></select></div></div>
-          <label for="listener-source">点播监听来源</label><select id="listener-source"><option value="web">内置 Oopz 网页</option><option value="desktop">Oopz 桌面窗口（兼容）</option></select>
+          <p class="hint" id="directory-status" aria-live="polite">从指令账号获取频道列表；放映账号也须加入所选域。</p>
+          <div class="fields"><div><label for="textChannel">指令文字频道</label><select id="textChannel" name="textChannel" required><option value="">请选择文字频道</option></select></div><div><label for="voiceChannel">放映语音频道</label><select id="voiceChannel" name="voiceChannel" required><option value="">请选择语音频道</option></select></div></div>
           <label class="toggle"><input type="checkbox" name="autoStart" id="autoStart"><span>启动后自动监听点播</span></label>
         </section>
         <section class="panel sharing-settings">

@@ -6,13 +6,17 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>OopzMoviesPlayer</AssemblyName>
-    <Version>0.1.0-dev.1</Version>
+    <Version>0.2.0</Version>
     <ApplicationIcon>ui/assets/app.ico</ApplicationIcon>
     <AssemblyTitle>Oopz放映员</AssemblyTitle>
     <Product>Oopz放映员</Product>
     <Description>Oopz 放映与视频源管理</Description>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
+    <EmbeddedResource Include="third_party/Ooptra/login-material.json" LogicalName="Ooptra.login-material.json" />
+    <Content Include="third_party/Ooptra/LICENSE.txt;third_party/Ooptra/NOTICE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute"><_Parameter1>OopzBackend.Checks</_Parameter1></AssemblyAttribute>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
     <Content Include="ui/**/*;automation/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>

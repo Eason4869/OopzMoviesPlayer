@@ -14,6 +14,11 @@
   --amber: #efb86c;
 }
 * { box-sizing: border-box; }
+.role-description { margin-top: 10px; }
+.account-identity { margin: 18px 0; }
+.account-identity dt { color: var(--muted); font-size: 13px; }
+.account-identity dd { overflow-wrap: anywhere; margin-top: 5px; }
+.channel-routing { grid-column: 1 / -1; }
 body { margin: 0; min-height: 100vh; display: grid; grid-template-columns: clamp(158px, 16vw, 220px) minmax(0, 1fr); }
 [hidden] { display: none !important; }
 h1, h2, p, dl, dd { margin: 0; }

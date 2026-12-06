@@ -29,6 +29,7 @@ document.addEventListener('click', event => {
 byId('refresh').onclick = () => send('refresh');
 byId('open-client').onclick = () => send('open-client');
 byId('login-oopz').onclick = () => send('login-oopz');
+byId('identify-b').onclick = () => send('identify-b');
 byId('discover-rooms').onclick = requestDirectory;
 byId('domain').onchange = () => updateChannels(byId('domain').value);
 byId('choose-client').onclick = () => send('choose-client');
@@ -42,7 +43,7 @@ byId('settings-form').onsubmit = event => {
   event.preventDefault();
   const form = Object.fromEntries(new FormData(event.target));
   const domainLabel = domains.find(domain => domain.id === form.domain)?.name || (form.domain === settings.domain ? settings.domainLabel : '');
-  send('save', { settings: { ...settings, ...form, domainLabel, autoStart: byId('autoStart').checked, embeddedListening: byId('listener-source').value === 'web' } });
+  send('save', { settings: { ...settings, ...form, domainLabel, autoStart: byId('autoStart').checked } });
 };
 byId('source-form').onsubmit = event => {
   event.preventDefault();
@@ -55,10 +56,9 @@ byId('app-settings-form').onsubmit = event => {
 
 function updateSettings({ settings: values, configured, startupEnabled }) {
   settings = values;
-  for (const field of ['account', 'clientPath']) byId(field).value = values[field];
+  for (const field of ['broadcastAccount', 'broadcastAccountId', 'clientPath']) byId(field).value = values[field] || '';
   updateDirectory(values.domain);
   byId('autoStart').checked = values.autoStart;
-  byId('listener-source').value = values.embeddedListening ? 'web' : 'desktop';
   byId('default-site').value = byId('request-site').value = values.site;
   byId('text-value').textContent = values.textChannel || '未配置';
   byId('voice-value').textContent = values.voiceChannel || '未配置';
@@ -111,15 +111,19 @@ function updateChannels(domainId, keep = false) {
 }
 
 function updateStatus(values) {
-  byId('rail-state').textContent = values.client ? 'Oopz 已运行' : 'Oopz 未运行';
-  byId('rail-dot').classList.toggle('is-on', values.client);
+  byId('rail-state').textContent = values.commandConnected ? '指令监听中' : '指令未连接';
+  byId('rail-dot').classList.toggle('is-on', values.commandConnected);
   const label = byId('client-status');
-  label.lastElementChild.textContent = values.client ? '客户端正在运行' : '客户端未运行';
-  label.firstElementChild.classList.toggle('is-on', values.client);
-  byId('embedded-status').textContent = values.embeddedReady ? '内置 Oopz 网页正在监听' : '请在内置 Oopz 网页登录，以启用帮助回复';
+  label.lastElementChild.textContent = values.broadcast ? '已进入放映房间并共享' : values.client ? '客户端已运行 · 放映账号登录及入房状态待放映时检查' : '客户端未运行 · 放映时自动启动';
+  label.firstElementChild.classList.toggle('is-on', values.broadcast);
+  byId('command-status').lastElementChild.textContent = values.commandConnected ? '正在监听文字频道' : '尚未连接文字频道';
+  byId('command-status').firstElementChild.classList.toggle('is-on', values.commandConnected);
+  byId('command-account').textContent = values.commandAccountId || '尚未登录';
+  byId('embedded-status').textContent = values.commandStatus || '请登录指令账号';
   byId('minimize-client').disabled = !values.window;
   byId('close-client').disabled = !values.window;
   byId('quit-client').disabled = !values.client;
+  byId('identify-b').disabled = values.busy || values.broadcast;
   byId('clientPath').placeholder = values.path || '自动查找 Oopz 安装目录';
   byId('service').textContent = values.service;
   byId('now-title').textContent = values.nowPlaying || '等待点播';
@@ -143,6 +147,7 @@ bridge?.addEventListener('message', ({ data }) => {
   if (data.type === 'status') updateStatus(data.value);
   if (data.type === 'path') byId('clientPath').value = data.value;
   if (data.type === 'directory') {
+    if (data.value.ok && Array.isArray(data.value.domains)) domains = [];
     for (const found of data.value.domains || []) {
       const old = domains.findIndex(domain => domain.id === found.id);
       if (old < 0) domains.push(found);
