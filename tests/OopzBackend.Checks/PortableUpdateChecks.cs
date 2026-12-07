@@ -114,6 +114,8 @@ static class PortableUpdateChecks
         var dataRoot = Path.Combine(directory, "用户 资料");
         var executable = Path.Combine(directory, "renamed app.exe");
         Directory.CreateDirectory(dataRoot);
+        Process? owner = null;
+        Exception? testFailure = null;
         try
         {
             var oldBinary = Path.Combine(directory, "old-fixture.exe");
@@ -127,55 +129,104 @@ static class PortableUpdateChecks
             var originalHash = Hash(executable);
             var staged = Path.Combine(directory, "verified.download");
             File.Copy(newBinary, staged);
-            using var owner = StartFixture(executable, dataRoot);
+            owner = StartFixture(executable, dataRoot);
             using (var helper = StagedPortableUpdate.StartHelper(owner, executable, staged, originalHash, Hash(staged),
                        dataRoot + Path.DirectorySeparatorChar))
             {
                 await Task.Delay(700);
                 Check(!owner.HasExited && !helper.HasExited && Hash(executable) == originalHash,
                     "helper waits for the running app to exit");
-                owner.Kill();
+                await ExitFixture(owner);
                 await helper.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
                 if (helper.ExitCode != 0)
                     throw new Exception("Replacement failed with exit code " + helper.ExitCode + ". " + PortableUpdate.TakeFailure(dataRoot));
             }
             Check(Hash(executable) == Hash(newBinary) && !File.Exists(staged), "the updated executable replaces the original");
-            Check(File.ReadAllText(Path.Combine(dataRoot, "launch.txt")) == "new", "restart preserves the Unicode data root");
+            using var active = await WaitForFixture(executable, dataRoot, "new", owner.Id);
             Check(PortableUpdate.TakeFailure(dataRoot) is null, "successful install records no error");
 
-            using var active = FindRestarts(executable).Single();
             File.Copy(badBinary, staged);
             using var rollback = StagedPortableUpdate.StartHelper(active, executable, staged, Hash(executable), Hash(staged), dataRoot);
-            active.Kill();
+            await ExitFixture(active);
             await rollback.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
-            Check(rollback.ExitCode != 0 && Hash(executable) == Hash(newBinary), "restore the previous executable after immediate restart failure");
+            if (rollback.ExitCode == 0 || Hash(executable) != Hash(newBinary))
+                throw new Exception("Could not restore previous executable: " + PortableUpdate.TakeFailure(dataRoot));
             Check(PortableUpdate.TakeFailure(dataRoot) is { Length: > 0 } && PortableUpdate.TakeFailure(dataRoot) is null,
                 "restart error is surfaced once");
-            using var restored = FindRestarts(executable).Single();
+            using var restored = await WaitForFixture(executable, dataRoot, "new", active.Id);
             Check(!restored.HasExited, "re-launch the restored executable");
         }
+        catch (Exception error) { testFailure = error; throw; }
         finally
         {
-            foreach (var process in FindRestarts(executable))
+            try
             {
-                using (process)
+                using (owner) { if (owner is not null) await ExitFixture(owner); }
+                foreach (var process in FindFixtures(executable, dataRoot, "*.ready"))
                 {
-                    if (!process.HasExited) process.Kill();
-                    await process.WaitForExitAsync();
+                    using (process) { await ExitFixture(process); }
                 }
+                await DeleteFixtureDirectory(directory);
             }
-            Directory.Delete(directory, recursive: true);
+            catch (Exception error) when (testFailure is not null)
+            {
+                Console.Error.WriteLine("Fixture cleanup also failed: " + error.Message);
+            }
         }
     }
 
-    static IEnumerable<Process> FindRestarts(string executable)
+    static async Task<Process> WaitForFixture(string executable, string dataRoot, string identity, int previousPid)
     {
-        foreach (var process in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(executable)))
+        for (var attempt = 0; attempt < 30; attempt++)
         {
-            if (process.MainModule?.FileName.Equals(executable, StringComparison.OrdinalIgnoreCase) == true)
-                yield return process;
-            else
+            foreach (var process in FindFixtures(executable, dataRoot, identity + "-*.ready"))
+            {
+                if (process.Id != previousPid) return process;
                 process.Dispose();
+            }
+            await Task.Delay(200);
+        }
+        throw new Exception("Restart did not confirm the expected executable and Unicode data root: " + identity);
+    }
+
+    static IEnumerable<Process> FindFixtures(string executable, string dataRoot, string pattern)
+    {
+        foreach (var marker in Directory.EnumerateFiles(dataRoot, pattern))
+        {
+            var name = Path.GetFileNameWithoutExtension(marker);
+            if (!int.TryParse(name.AsSpan(name.LastIndexOf('-') + 1), out var pid)) continue;
+            Process? process = null;
+            var matchesPath = false;
+            try
+            {
+                process = Process.GetProcessById(pid);
+                matchesPath = !process.HasExited &&
+                    string.Equals(process.MainModule?.FileName, executable, StringComparison.OrdinalIgnoreCase);
+            }
+            catch (ArgumentException) { }
+            catch (InvalidOperationException) when (process?.HasExited == true) { }
+            if (matchesPath) yield return process!;
+            else process?.Dispose();
+        }
+    }
+
+    static async Task ExitFixture(Process process)
+    {
+        try { if (!process.HasExited) process.Kill(); }
+        catch (InvalidOperationException) when (process.HasExited) { }
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+    }
+
+    static async Task DeleteFixtureDirectory(string directory)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try { Directory.Delete(directory, recursive: true); return; }
+            catch (Exception error) when (attempt < 20 && (error is IOException or UnauthorizedAccessException))
+            {
+                // Windows may still have the terminated image open briefly.
+                await Task.Delay(250);
+            }
         }
     }
 
@@ -193,7 +244,8 @@ static class PortableUpdateChecks
             public static class Entry {
                 public static void Main(string[] args) {
                     if (args.Length != 2 || args[0] != "--data-dir") System.Environment.Exit(5);
-                    System.IO.File.WriteAllText(System.IO.Path.Combine(args[1], "launch.txt"), "{{identity}}");
+                    var ready = "{{identity}}-" + System.Diagnostics.Process.GetCurrentProcess().Id + ".ready";
+                    System.IO.File.WriteAllText(System.IO.Path.Combine(args[1], ready), "");
                     {{(wait ? "System.Threading.Thread.Sleep(60000);" : "System.Environment.Exit(9);")}}
                 }
             }
