@@ -1,0 +1,53 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-2025
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Run C# regression checks
+        run: dotnet run --project tests/OopzBackend.Checks --configuration Release
+
+      - name: Run player tests
+        run: node --test tests/*.mjs
+
+      - name: Run PowerShell desktop targeting checks
+        run: ./tests/desktop-targeting.ps1
+
+      - name: Package the Windows x64 portable app
+        run: >
+          dotnet publish OopzProjectionist.csproj -c Release -r win-x64 --self-contained true
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:IncludeAllContentForSelfExtract=true -p:EnableCompressionInSingleFile=true
+          -p:DebugType=None -p:DebugSymbols=false -o publish/portable-win-x64
+
+      - name: Record executable hash
+        run: Get-FileHash publish/portable-win-x64/OopzMoviesPlayer.exe -Algorithm SHA256 | Format-List
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: OopzMoviesPlayer-win-x64
+          path: publish/portable-win-x64/OopzMoviesPlayer.exe
+          if-no-files-found: error
+          compression-level: 0
