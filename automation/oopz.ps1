@@ -40,7 +40,8 @@ public static class ProjectionDesktop {
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr wnd);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr wnd, int action);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr wnd);
-    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr wnd);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint x, uint y, int data, UIntPtr extra);
 
     public static bool IsBlue(Color pixel) {
         return pixel.B > pixel.R + 50 && pixel.G > pixel.R + 23;
@@ -241,7 +242,7 @@ public static class ProjectionDesktop {
         }
     }
 
-    function Click($where, [switch]$Twice, [switch]$MoveOnly) {
+    function Click($where, [switch]$Twice, [switch]$MoveOnly, [int]$WheelDelta = 0) {
         if (-not $where) { throw '没有找到要操作的 Oopz 控件。' }
         if (-not $windowRegion.Contains([int]$where.x,[int]$where.y)) { throw 'Oopz 控件不在窗口可视范围内。' }
         $point = [ProjectionDesktop+Pt]::new()
@@ -259,6 +260,11 @@ public static class ProjectionDesktop {
             if ([ProjectionDesktop]::GetAncestor([ProjectionDesktop]::WindowFromPhysicalPoint($point), 2) -ne $handle) { throw 'Oopz 控件被其他窗口遮挡。' }
             if (-not [ProjectionDesktop]::SetPhysicalCursorPos($point.X, $point.Y)) { throw 'Windows 没有接受 Oopz 控件位置。' }
             if ($MoveOnly) { Start-Sleep -Milliseconds 850; return }
+            if ($WheelDelta) {
+                [ProjectionDesktop]::mouse_event(0x0800, 0, 0, $WheelDelta, [UIntPtr]::Zero)
+                Start-Sleep -Milliseconds 410
+                return
+            }
             [ProjectionDesktop]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
             [ProjectionDesktop]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
             if ($Twice) {
@@ -287,7 +293,65 @@ public static class ProjectionDesktop {
             }
             if (($line.key -replace '[·•.・]', '') -eq 'oopz放映员播放器') {return $line}
         }
+
+        # The picker may return the two halves of one caption as separate OCR lines.
+        $suffixes = @($lines | Where-Object { ($_.key -replace '[·•.・]', '') -eq '播放器' -and $_.height -gt 0 })
+        $candidates = @(foreach ($prefix in $lines | Where-Object { ($_.key -replace '[·•.・]', '') -eq 'oopz放映员' -and $_.height -gt 0 }) {
+            foreach ($suffix in $suffixes) {
+                $height = [Math]::Max($prefix.height, $suffix.height)
+                $gap = $suffix.left - $prefix.right
+                if ($gap -ge 0 -and $gap -le 2*$height -and [Math]::Abs($prefix.y - $suffix.y) -le $height/2) {
+                    [pscustomobject]@{left=$prefix.left;right=$suffix.right;x=[int](($prefix.left + $suffix.right)/2);y=[int](($prefix.y + $suffix.y)/2);height=$height}
+                }
+            }
+        })
+        if ($candidates.Count -eq 1) { return $candidates[0] }
         return $null
+    }
+
+    function Find-ShareProgramGrid($lines) {
+        $resolution = Find-Line $lines '分辨率'
+        $start = Find-Line $lines '开始共享'
+        if (-not ($resolution -and $start) -or $start.y -le $resolution.y -or $start.x -lt $resolution.left) { return }
+        $tabs = @($lines | Where-Object { $_.left -lt $resolution.left -and [Math]::Abs($_.y - $resolution.y) -le 22*$layoutScale })
+        $program = Find-Line $tabs '程序'
+        if ($program) {
+            $left = $program.left - 18*$layoutScale
+            $top = $program.y + 13*$layoutScale
+        } else {
+            # OCR can drop the first character of 程序. The program-audio setting confirms the active tab.
+            $sound = Find-Line $lines '共享该程序的声音'
+            $titles = @($lines | Where-Object { $_.right -lt $resolution.left -and $_.y -lt ($resolution.y - 30*$layoutScale) })
+            $title = Find-Line @($titles | Sort-Object y -Descending) '屏幕共享' -exact $true
+            if (-not ($sound -and $title) -or $sound.x -lt $resolution.left -or $sound.y -ge $start.y) { return }
+            $left = $title.left
+            $top = $resolution.y + 12*$layoutScale
+        }
+        $area = Region $left $top ($resolution.left - 12*$layoutScale) ($start.y + 28*$layoutScale)
+        if ($area.Width -lt 90*$layoutScale -or $area.Height -lt 92*$layoutScale) { return }
+        [pscustomobject]@{Tab=$program; Area=$area}
+    }
+
+    function Find-PlayerInGrid([Drawing.Rectangle]$area) {
+        $source = Find-PlayerSource @(Inspect $area)
+        if ($source) { return $source }
+
+        # Scan from the top because Oopz can remember its previous scroll position.
+        $pointer = Center $area
+        Click $pointer -WheelDelta 7200
+        $step = if ($area.Height -ge 280*$layoutScale) { -240 } else { -120 }
+        $previous = $null
+        $stationary = 0
+        for ($page = 0; $page -lt 24; $page++) {
+            $lines = @(Inspect $area)
+            $source = Find-PlayerSource $lines
+            if ($source) { return $source }
+            $signature = ($lines | Sort-Object y,x | ForEach-Object { '{0}:{1}' -f [int]($_.y/5),$_.key }) -join '|'
+            $stationary = if ($signature -eq $previous) { $stationary + 1 } else { 0 }
+            if ($stationary -ge 2 -or $page -eq 23) { break }
+            $previous = $signature
+            Click $pointer -WheelDelta $step
+        }
     }
 
     function Region([double]$left, [double]$top, [double]$right, [double]$bottom) {
@@ -664,7 +728,11 @@ public static class ProjectionDesktop {
     }
 
     if (-not $voice) { throw ('未找到唯一可操作的语音频道 ' + $settings.VoiceChannel + '。') }
-    if ($context.action -ne 'share' -or -not [ProjectionDesktop]::IsWindow([IntPtr]$context.player)) { throw '独立播放器窗口尚未就绪。' }
+    $playerHandle = [IntPtr]$context.player
+    if ($context.action -ne 'share' -or -not [ProjectionDesktop]::IsWindow($playerHandle)) { throw '独立播放器窗口尚未就绪。' }
+    if ([ProjectionDesktop]::IsIconic($playerHandle) -or -not [ProjectionDesktop]::IsWindowVisible($playerHandle)) {
+        throw '播放器窗口已隐藏或最小化，无法作为共享来源。'
+    }
     $stage = '进入语音频道'
     $head = @(Inspect $header)
     function In-VoiceRoom($lines, $sidebar, $ownControls = @()) {
@@ -713,10 +781,14 @@ public static class ProjectionDesktop {
     for ($attempt = 0; $attempt -lt 4; $attempt++) {
         Start-Sleep -Milliseconds 180
         $options = @(Read-ShareOptions)
-        $source = Find-PlayerSource $options
-        if ($source -and (Find-Line $options '开始共享') -and (Find-Line $options '共享该程序的声音')) {break}
+        $programGrid = Find-ShareProgramGrid $options
+        if ($programGrid) { break }
     }
-    if (-not $source) { throw '共享列表尚未识别到 Oopz放映员 · 播放器。' }
+    if (-not $programGrid) { throw '未识别到共享选择框中的程序列表，请检查 Oopz 是否有提示弹窗。' }
+    if ($programGrid.Tab) { Click $programGrid.Tab }
+    $source = Find-PlayerInGrid $programGrid.Area
+    if (-not $source) { throw '已查找共享程序列表，未找到 Oopz放映员 · 播放器。' }
+    $options = @(Read-ShareOptions)
     if (-not (Find-Line $options '开始共享')) { throw '共享选择框尚未识别到开始共享按钮。' }
     if (-not (Find-Line $options '共享该程序的声音')) { throw '共享选择框尚未识别到程序声音设置。' }
     $frame = Get-Frame

@@ -4,7 +4,8 @@ $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$parseErrors)
 if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 $functions = @('Compact', 'Find-Line', 'Find-VoiceRow', 'Voice-Heading', 'In-VoiceRoom', 'Find-PlayerSource', 'Find-SelfShare', 'Find-DomainEntry',
-    'Region', 'Center', 'Find-SidebarEdge', 'Find-Avatar', 'Find-PlayerPreview', 'Is-SelectedOption', 'Find-SoundCheckbox')
+    'Region', 'Center', 'Find-SidebarEdge', 'Find-Avatar', 'Find-PlayerPreview', 'Is-SelectedOption', 'Find-SoundCheckbox',
+    'Find-ShareProgramGrid', 'Find-PlayerInGrid')
 foreach ($name in $functions) {
     $function = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name}, $true)
     Invoke-Expression $function.Extent.Text
@@ -40,6 +41,57 @@ $dashboard=[pscustomobject]@{key='oopz放映员';text='Oopz放映员';left=300;x
 if ((Find-PlayerSource @($dashboard,$caption)).x -ne 710) {throw 'Player must be found by full title rather than tile position'}
 if (Find-PlayerSource @($dashboard)) {throw 'Dashboard must never be selected as player'}
 'PASS player source title, arbitrary position, dashboard exclusion'
+
+$prefix = [pscustomobject]@{key='oopz放映员';left=1006;right=1170;x=1088;y=1199;height=27}
+$suffix = [pscustomobject]@{key='播放器';left=1219;right=1305;x=1262;y=1195;height=26}
+$split = Find-PlayerSource @($dashboard,$suffix,$prefix)
+if (-not $split -or $split.left -ne $prefix.left -or $split.right -ne $suffix.right -or $split.x -lt 1150 -or $split.x -gt 1160) {
+    throw 'OCR fragments from the same player caption must be joined using visible geometry'
+}
+$otherTile = [pscustomobject]@{key='播放器';left=1565;right=1650;x=1608;y=1199;height=27}
+$otherRow = [pscustomobject]@{key='播放器';left=1219;right=1305;x=1262;y=1270;height=26}
+if (Find-PlayerSource @($prefix,$otherTile,$otherRow)) {throw 'Never pair titles across separate cards or rows'}
+'PASS split player title, adjacent-card rejection and cross-row rejection'
+
+Add-Type -AssemblyName System.Drawing
+$layoutScale = 2
+$windowRegion = [Drawing.Rectangle]::new(0,0,2380,1440)
+$program = [pscustomobject]@{key='程序';left=450;x=478;y=420}
+$screen = [pscustomobject]@{key='屏幕';left=586;x=614;y=420}
+$resolution = [pscustomobject]@{key='分辨率';left=1434;x=1470;y=424}
+$start = [pscustomobject]@{key='开始共享';left=1635;x=1690;y=1210}
+$view = Find-ShareProgramGrid @($program,$screen,$resolution,$start)
+if (-not $view -or $view.Tab.x -ne $program.x -or -not $view.Area.Contains(650,1100) -or $view.Area.Contains($start.x,$start.y)) {
+    throw 'Pointer and OCR must be scoped to the actual program grid'
+}
+if (Find-ShareProgramGrid @($program,$start)) {throw 'An unconfirmed program grid must not be scrolled'}
+$dialog = [pscustomobject]@{key='屏幕共享';left=410;right=553;x=482;y=202}
+$sound = [pscustomobject]@{key='共享该程序的声音';left=1470;right=1710;x=1590;y=886}
+$brokenTab = [pscustomobject]@{key='序o屏幕';left=479;right=641;x=560;y=421}
+$confirmedProgram = Find-ShareProgramGrid @($dialog,$brokenTab,$resolution,$sound,$start)
+if (-not $confirmedProgram -or $confirmedProgram.Tab -or -not $confirmedProgram.Area.Contains(650,1100)) {
+    throw 'A dropped 程 OCR character must not hide a dialog whose active program mode is confirmed by its audio setting'
+}
+if (Find-ShareProgramGrid @($dialog,$brokenTab,$resolution,$start)) {throw 'A broken tab label without program-mode evidence must not authorize scrolling'}
+
+function Inspect($area) {
+    if ($area -ne $view.Area) { throw 'Source OCR escaped the confirmed program grid' }
+    $pages[$pageIndex]
+}
+function Click($point,[int]$WheelDelta) {
+    if (-not $view.Area.Contains($point.x,$point.y) -or -not $WheelDelta) { throw 'Source search must scroll inside its list without clicking' }
+    $script:wheelCount++
+    $script:pageIndex = if ($WheelDelta -gt 0) { 0 } else { [Math]::Min($pages.Count-1,$pageIndex+1) }
+}
+$pages = @(@($dashboard), @([pscustomobject]@{key='decoy';left=500;x=650;y=873}), @($caption))
+$pageIndex = 0
+$wheelCount = 0
+if ((Find-PlayerInGrid $view.Area).x -ne 710 -or $wheelCount -lt 2) {throw 'Find the exact player on a lower, previously unread page'}
+$pages = @(@($dashboard), @([pscustomobject]@{key='decoy';left=500;x=650;y=873}))
+$pageIndex = 0
+$wheelCount = 0
+if ((Find-PlayerInGrid $view.Area) -or $wheelCount -gt 5) {throw 'Stop after the list stops moving without guessing a source'}
+'PASS scrollable program grid, off-screen exact player, and finite missing-source search'
 $cardShare=[pscustomobject]@{key='屏幕共享';left=600;x=639;y=316}
 if ((Find-SelfShare @($controls[0],$cardShare)).x -ne 639) {throw 'Share must use own card control'}
 if (Find-SelfShare @($cardShare)) {throw 'Cannot click another card without own speaking control'}

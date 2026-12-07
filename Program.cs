@@ -1162,7 +1162,8 @@ static class OopzDesktop
         var error = process.StandardError.ReadToEndAsync();
         try
         {
-            await process.WaitForExitAsync(stop).WaitAsync(TimeSpan.FromSeconds(action is "scan" or "self-check" ? 12 : 35), stop);
+            var seconds = action switch { "scan" or "self-check" => 12, "share" => 55, _ => 35 };
+            await process.WaitForExitAsync(stop).WaitAsync(TimeSpan.FromSeconds(seconds), stop);
             var text = await output;
             await error;
             return JsonSerializer.Deserialize<OopzResult>(text, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? new(false, "Oopz 桌面脚本没有返回可用状态。", []);
