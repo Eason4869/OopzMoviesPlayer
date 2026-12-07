@@ -26,7 +26,18 @@ static class Program
         var url = Option("--verify-url");
         var verify = command is { Length: > 0 } ? new LiveVerification(command, url, args.Contains("--verify-send", StringComparer.Ordinal), args.Contains("--verify-audio", StringComparer.Ordinal)) : null;
         var browserData = verify is null ? null : Option("--browser-data");
-        Application.Run(new Dashboard(new AppFiles(root, browserData), verify, args.Contains("--oopz-login", StringComparer.Ordinal)));
+        var openOopzLogin = args.Contains("--oopz-login", StringComparer.Ordinal);
+        using var dashboard = new Dashboard(new AppFiles(root, browserData), verify, openOopzLogin);
+        using var context = new ApplicationContext();
+        dashboard.FormClosed += (_, _) => context.ExitThread();
+        void StartDashboard(object? sender, EventArgs e)
+        {
+            Application.Idle -= StartDashboard;
+            dashboard.Start(openOopzLogin);
+        }
+        Application.Idle += StartDashboard;
+        try { Application.Run(context); }
+        finally { Application.Idle -= StartDashboard; }
     }
 }
 
@@ -67,18 +78,16 @@ sealed class Dashboard : Form
     bool exitRequested;
     bool embeddedReady;
     bool discovering;
-    bool selfCheckStarted;
     bool sendingReplies;
     bool selfChecking;
     DateTimeOffset? selfCheckedAt;
     SelfCheckItem[] selfCheck = [];
-    bool updateChecked;
     bool checkingUpdate;
     PortableUpdateRelease? availableUpdate;
     string updateMessage = "等待检查更新";
     DateTimeOffset nextDiscovery;
     bool verificationClaimed;
-    AppSettings? broadcastSettings;
+    AppSettings? playbackClient;
     string service = "正在启动";
     string nowPlaying = "";
     ProjectionRequest? currentRequest;
@@ -102,7 +111,6 @@ sealed class Dashboard : Form
         MinimumSize = new Size(Math.Min(650, restoredSize.Width), Math.Min(500, restoredSize.Height));
         StartPosition = FormStartPosition.CenterScreen;
         Size = restoredSize;
-        WindowState = FormWindowState.Maximized;
         Icon = Program.BrandIcon;
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开主界面", null, (_, _) => RestoreDashboard());
@@ -119,7 +127,6 @@ sealed class Dashboard : Form
                 try { await ConfigureOopzCredentials(); }
                 catch (Exception error) { Send("error", error.Message); }
             }
-            else if (settings.StartInTray && settings.Configured) WindowState = FormWindowState.Minimized;
         };
         timer.Tick += async (_, _) => await Tick();
         Resize += (_, _) => { if (WindowState == FormWindowState.Minimized) Hide(); };
@@ -135,7 +142,23 @@ sealed class Dashboard : Form
         };
     }
 
-    void RestoreDashboard() { Show(); WindowState = FormWindowState.Maximized; Activate(); }
+    public void Start(bool openOopzLogin)
+    {
+        if (settings.StartInTray && !openOopzLogin)
+            _ = Handle; // Keep a hidden handle so closing from the tray runs the normal shutdown path.
+        else
+            RestoreDashboard();
+
+        service = !settings.Configured ? "请先设置放映频道" : settings.AutoStart ? "正在检查 Oopz" : "监听已暂停";
+        timer.Start();
+        if (verification is null)
+        {
+            _ = RunSelfCheck();
+            _ = CheckForUpdates(automatic: true);
+        }
+    }
+
+    void RestoreDashboard() { WindowState = FormWindowState.Maximized; Show(); Activate(); }
 
     async void CloseDashboard(object? sender, FormClosingEventArgs e)
     {
@@ -145,7 +168,7 @@ sealed class Dashboard : Form
             Hide();
             return;
         }
-        if ((!broadcast && !busy) || closing || e.CloseReason == CloseReason.WindowsShutDown) return;
+        if ((!broadcast && !busy && playbackClient is null) || closing || e.CloseReason == CloseReason.WindowsShutDown) return;
         e.Cancel = true;
         closing = true;
         timer.Stop();
@@ -173,8 +196,6 @@ sealed class Dashboard : Form
             };
             web.WebMessageReceived += Message;
             web.Navigate(DashboardAddress);
-            service = !settings.Configured ? "请先设置放映频道" : settings.AutoStart ? "正在检查 Oopz" : "监听已暂停";
-            timer.Start();
         }
         catch (Exception e) { MessageBox.Show(this, "无法启动 WebView2。" + e.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
@@ -190,16 +211,6 @@ sealed class Dashboard : Form
             {
                 case "init":
                     SendSettings(); SendStatus(); SendSelfCheck(); SendUpdate();
-                    if (verification is null && !selfCheckStarted)
-                    {
-                        selfCheckStarted = true;
-                        _ = RunSelfCheck();
-                    }
-                    if (verification is null && !updateChecked)
-                    {
-                        updateChecked = true;
-                        _ = CheckForUpdates(automatic: true);
-                    }
                     break;
                 case "save":
                     var next = (root.GetProperty("settings").Deserialize<AppSettings>(Json) ?? settings).Validate();
@@ -235,7 +246,7 @@ sealed class Dashboard : Form
                         if (file.ShowDialog(this) == DialogResult.OK) Send("path", file.FileName);
                     break;
                 case "open-client":
-                    OopzDesktop.Open(settings, activate: true);
+                    await PrepareDesktop(settings, lifetime.Token, activate: true);
                     service = "正在检查 Oopz";
                     SendStatus();
                     break;
@@ -243,14 +254,16 @@ sealed class Dashboard : Form
                     await ConfigureOopzCredentials();
                     break;
                 case "identify-b":
-                    if (busy || broadcast) throw new InvalidOperationException("请在放映结束后识别或切换放映账号。");
-                    await OopzDesktop.EnsureWindow(settings, CancellationToken.None);
-                    var identity = await Desktop("identity", settings);
-                    if (!identity.Ok || string.IsNullOrEmpty(identity.AccountId)) throw new InvalidOperationException(identity.Message);
-                    if (identity.AccountId == await backend.PublicAccountId()) throw new InvalidOperationException("客户端与指令账号是同一个账号，请先在客户端切换为另一个放映账号。");
-                    settings = (settings with { BroadcastAccountId = identity.AccountId }).Validate(requireChannel: false);
+                    if (busy || broadcast || playbackClient is not null || ending is not null)
+                        throw new InvalidOperationException("请在放映结束后识别或切换放映账号。");
+                    var scope = settings;
+                    var account = await PrepareDesktop(scope, lifetime.Token, identify: true);
+                    if (account == await backend.PublicAccountId(lifetime.Token)) throw new InvalidOperationException("客户端与指令账号是同一个账号，请先在客户端切换为另一个放映账号。");
+                    if (busy || broadcast || playbackClient is not null || scope.ClientPath != settings.ClientPath)
+                        throw new InvalidOperationException("放映已开始或客户端路径已改变，请稍后重新识别。");
+                    settings = (settings with { BroadcastAccountId = account! }).Validate(requireChannel: false);
                     files.Save(settings); SendSettings();
-                    Send("notice", "已绑定当前客户端为放映账号：" + identity.AccountId);
+                    Send("notice", "已绑定当前客户端为放映账号：" + account);
                     break;
                 case "discover-rooms": await DiscoverRooms(true); break;
                 case "minimize-client":
@@ -260,9 +273,14 @@ sealed class Dashboard : Form
                     break;
                 case "close-client":
                 case "quit-client":
-                    if (broadcast || busy) await Stop(clearQueue: true);
-                    if (Read(root, "action") == "quit-client") await OopzDesktop.Exit(settings);
-                    else OopzDesktop.CloseWindow();
+                    if (broadcast || busy || playbackClient is not null) await Stop(clearQueue: true);
+                    await desktop.WaitAsync(lifetime.Token);
+                    try
+                    {
+                        if (Read(root, "action") == "quit-client") await OopzDesktop.Exit(settings);
+                        else OopzDesktop.CloseWindow();
+                    }
+                    finally { desktop.Release(); }
                     service = "Oopz 桌面客户端窗口已关闭";
                     SendStatus();
                     break;
@@ -325,7 +343,7 @@ sealed class Dashboard : Form
         }
     }
 
-    bool CanRestartForUpdate => !busy && !broadcast && ending is null && requests.Count == 0 &&
+    bool CanRestartForUpdate => !busy && !broadcast && playbackClient is null && ending is null && requests.Count == 0 &&
         (currentRequest is null || player is null || player.IsDisposed) && !authenticating;
 
     async Task InstallUpdate()
@@ -396,7 +414,7 @@ sealed class Dashboard : Form
             {
                 try
                 {
-                    var recognized = await OopzDesktop.Run("self-check", scope, readOnly: true);
+                    var recognized = await Desktop("self-check", scope, stop: lifetime.Token, readOnly: true);
                     items.Add(new("客户端界面识别", recognized.Ok, recognized.Message));
                 }
                 catch (Exception error) { items.Add(new("客户端界面识别", false, error.Message)); }
@@ -598,7 +616,7 @@ sealed class Dashboard : Form
             return;
         }
         var position = requests.Count;
-        var startsNow = ending is null && !busy && !broadcast && position == 1;
+        var startsNow = ending is null && playbackClient is null && !busy && !broadcast && position == 1;
         ReplyInChannel(address, (startsNow ? "正在准备播放" : $"已加入列队第 {position} 位") + $"｜{request.DisplayName()}");
         StartNext();
     }
@@ -677,7 +695,7 @@ sealed class Dashboard : Form
 
     void StartNext()
     {
-        if (closing || ending is not null || busy || broadcast || !requests.TryDequeue(out var request)) return;
+        if (closing || ending is not null || busy || broadcast || playbackClient is not null || !requests.TryDequeue(out var request)) return;
         starting = Play(request, settings);
     }
 
@@ -700,6 +718,7 @@ sealed class Dashboard : Form
             }
             var resolved = VideoSite.Resolve(request.VerifiedUrl ?? request.Title, request.Site);
             if (request.RequireSite && resolved.Site.Key != request.Site) throw new InvalidOperationException("播放链接与指令指定的视频来源不符。");
+            if (!request.Preview) await PrepareDesktop(scope, token, forPlayback: true);
             BrowserWindow window;
             PlayerPlayback result;
             try { (window, result) = await PreparePlayer(request, resolved, token); }
@@ -723,7 +742,7 @@ sealed class Dashboard : Form
                 if (!await window.SetPaused(true)) throw new InvalidOperationException("未能在共享前暂停视频，已暂停共享步骤。");
                 paused = true;
                 Proof("等待共享", "视频已暂停，保留播放全屏");
-                await OopzDesktop.EnsureWindow(scope, token);
+                if (!OopzDesktop.IsRunning) await PrepareDesktop(scope, token, forPlayback: true);
                 // Keep the fullscreen source rendered while exposing the desktop controls.
                 // Minimizing it can make Oopz omit the window from its source list.
                 window.SendToBack();
@@ -731,7 +750,6 @@ sealed class Dashboard : Form
                 if (!share.Ok) throw new InvalidOperationException(share.Message);
                 Proof("进房并共享", share.Message);
                 broadcast = true;
-                broadcastSettings = scope;
                 if (verification?.AudioProbe == true)
                 {
                     Proof("主进程音频对照", "开始六秒提示音，视频保持暂停");
@@ -778,7 +796,19 @@ sealed class Dashboard : Form
                 ReplyInChannel(replyTo, error is PlaybackSelectionException ? error.Message
                     : $"未能开始放映｜{request.DisplayName()}。请在放映员窗口查看原因。");
         }
-        finally { playback.Dispose(); playback = null; busy = false; SendStatus(); }
+        finally
+        {
+            if (!broadcast && !token.IsCancellationRequested)
+            {
+                try { await ExitPlaybackClient(); }
+                catch (Exception error)
+                {
+                    service = $"{service} · {error.Message}";
+                    Send("error", service);
+                }
+            }
+            playback.Dispose(); playback = null; busy = false; SendStatus();
+        }
     }
 
     async Task<(BrowserWindow Window, PlayerPlayback Result)> PreparePlayer(ProjectionRequest request,
@@ -883,20 +913,11 @@ sealed class Dashboard : Form
     {
         playback?.Cancel();
         if (starting is not null) await starting;
-        if (broadcast)
+        try { await ExitPlaybackClient(); }
+        catch
         {
-            if (OopzDesktop.HasProcess)
-            {
-                var state = await Desktop("stop", broadcastSettings ?? settings);
-                if (!state.Ok)
-                {
-                    if (player is { IsDisposed: false } && await player.SetPaused(true)) paused = true;
-                    throw new InvalidOperationException(state.Message);
-                }
-                Proof("结束共享", state.Message);
-            }
-            broadcast = false;
-            broadcastSettings = null;
+            if (player is { IsDisposed: false } && await player.SetPaused(true)) paused = true;
+            throw;
         }
         player?.Close();
         player = null;
@@ -904,6 +925,50 @@ sealed class Dashboard : Form
         currentRequest = null;
         paused = false;
         service = "放映已结束";
+    }
+
+    async Task<string?> PrepareDesktop(AppSettings scope, CancellationToken stop, bool activate = false,
+        bool identify = false, bool forPlayback = false)
+    {
+        await desktop.WaitAsync(stop);
+        try
+        {
+            var started = await OopzDesktop.EnsureWindow(scope, stop, activate,
+                forPlayback ? () => playbackClient = scope : null);
+            if (!started && !identify && !forPlayback) return null;
+            var result = await OopzDesktop.IdentifyWithRetry(started,
+                token => OopzDesktop.Run("identity", scope, stop: token), stop);
+            if (!result.Ok || string.IsNullOrEmpty(result.AccountId)) throw new InvalidOperationException(result.Message);
+            if (forPlayback)
+            {
+                if (result.AccountId != scope.BroadcastAccountId)
+                    throw new InvalidOperationException("当前客户端账号与绑定的放映账号不同，未进行共享。");
+                playbackClient = scope;
+            }
+            return result.AccountId;
+        }
+        finally { desktop.Release(); }
+    }
+
+    async Task ExitPlaybackClient()
+    {
+        if (playbackClient is not { } scope) return;
+        await desktop.WaitAsync();
+        try
+        {
+            await OopzDesktop.StopAndExit(async () =>
+            {
+                if (!broadcast || !OopzDesktop.HasProcess) return;
+                var state = await OopzDesktop.Run("stop", scope);
+                if (!state.Ok) throw new InvalidOperationException(state.Message);
+                broadcast = false;
+                Proof("结束共享", state.Message);
+            }, () => OopzDesktop.Exit(scope));
+            broadcast = false;
+            playbackClient = null;
+            Proof("退出客户端", "已确认 Oopz 桌面客户端退出。");
+        }
+        finally { desktop.Release(); }
     }
 
     async Task<OopzResult> Desktop(string action, AppSettings scope, IntPtr window = default, CancellationToken stop = default, bool locateDomain = false, bool readOnly = false)
@@ -916,7 +981,10 @@ sealed class Dashboard : Form
     void SendStatus() => Send("status", new { client = OopzDesktop.HasProcess, window = OopzDesktop.IsRunning,
         commandConnected = backend.Connected, commandAccountId = backend.AccountId, commandStatus = backend.Status,
         path = OopzDesktop.Find(settings), service, nowPlaying, busy, broadcast, paused, queued = requests.Count });
-    void Send(string type, object value) => ui.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(new { type, value }, Json));
+    void Send(string type, object value)
+    {
+        if (!ui.IsDisposed) ui.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(new { type, value }, Json));
+    }
     void Proof(string phase, string detail)
     {
         if (verification is null) return;
@@ -977,12 +1045,14 @@ static class OopzDesktop
         finally { foreach (var process in processes) process.Dispose(); }
         return new[]
         {
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Oopz", "oopz-runner.exe"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Oopz", "oopz-runner.exe")
-        }.FirstOrDefault(File.Exists) ?? "";
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Oopz"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Oopz"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Oopz")
+        }.SelectMany(folder => new[] { Path.Combine(folder, "oopz-runner.exe"), Path.Combine(folder, "oopz.exe") })
+            .FirstOrDefault(File.Exists) ?? "";
     }
 
-    public static void Open(AppSettings settings, bool activate)
+    static bool Open(AppSettings settings, bool activate)
     {
         if (IsRunning)
         {
@@ -997,11 +1067,12 @@ static class OopzDesktop
                     return true;
                 });
             }
-            return;
+            return false;
         }
         var path = Find(settings);
         if (!File.Exists(path) || Path.GetFileName(path).ToLowerInvariant() is not ("oopz-runner.exe" or "oopz.exe")) throw new InvalidOperationException("请在 Oopz 管理中设置客户端路径。");
         Process.Start(new ProcessStartInfo(path) { WorkingDirectory = Path.GetDirectoryName(path), UseShellExecute = true })?.Dispose();
+        return true;
     }
 
     public static void Minimize()
@@ -1012,16 +1083,45 @@ static class OopzDesktop
 
     public static void CloseWindow() => Any(Process.GetProcessesByName("oopz"), process => process.CloseMainWindow());
 
-    public static async Task EnsureWindow(AppSettings settings, CancellationToken stop)
+    public static async Task<bool> EnsureWindow(AppSettings settings, CancellationToken stop, bool activate, Action? onLaunch)
     {
-        if (IsRunning) return;
-        Open(settings, activate: false);
+        stop.ThrowIfCancellationRequested();
+        if (!Open(settings, activate)) return false;
+        onLaunch?.Invoke();
         for (var attempt = 0; attempt < 20; attempt++)
         {
             await Task.Delay(950, stop);
-            if (IsRunning) return;
+            if (IsRunning) return true;
         }
         throw new InvalidOperationException("等待 Oopz 桌面客户端启动超时。");
+    }
+
+    internal static async Task<OopzResult> IdentifyWithRetry(bool started,
+        Func<CancellationToken, Task<OopzResult>> identifyOnce, CancellationToken stop)
+    {
+        var minimum = started ? 2 : 1;
+        OopzResult result = new(false, "尚未识别到放映账号。", []);
+        for (var attempt = 1; attempt <= 3; attempt++)
+        {
+            if (attempt > 1) await Task.Delay(450, stop);
+            stop.ThrowIfCancellationRequested();
+            try { result = await identifyOnce(stop); }
+            catch (TimeoutException) { result = new(false, "识别客户端账号超时，请检查 Oopz 启动弹窗。", []); }
+            if (attempt >= minimum && result.Ok && !string.IsNullOrEmpty(result.AccountId)) return result;
+        }
+        return result;
+    }
+
+    internal static async Task StopAndExit(Func<Task> stopShare, Func<Task> exitClient)
+    {
+        Exception? stopError = null;
+        try { await stopShare(); }
+        catch (Exception error) { stopError = error; }
+        try { await exitClient(); }
+        catch (Exception error) when (stopError is not null)
+        {
+            throw new InvalidOperationException($"{stopError.Message} · {error.Message}", error);
+        }
     }
 
     public static async Task Exit(AppSettings settings)
@@ -1048,8 +1148,10 @@ static class OopzDesktop
         if (HasProcess) throw new InvalidOperationException("尚未确认 Oopz 进程已退出。");
     }
 
-    public static async Task<OopzResult> Run(string action, AppSettings settings, IntPtr player = default, bool locateDomain = false, bool readOnly = false)
+    public static async Task<OopzResult> Run(string action, AppSettings settings, IntPtr player = default, bool locateDomain = false,
+        bool readOnly = false, CancellationToken stop = default)
     {
+        stop.ThrowIfCancellationRequested();
         var command = "& ([scriptblock]::Create([IO.File]::ReadAllText($env:OOPZ_PROJECTION_SCRIPT)))";
         var info = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8 };
         foreach (var token in new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand", Convert.ToBase64String(Encoding.Unicode.GetBytes(command)) }) info.ArgumentList.Add(token);
@@ -1060,7 +1162,7 @@ static class OopzDesktop
         var error = process.StandardError.ReadToEndAsync();
         try
         {
-            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(action is "scan" or "self-check" ? 12 : 35));
+            await process.WaitForExitAsync(stop).WaitAsync(TimeSpan.FromSeconds(action is "scan" or "self-check" ? 12 : 35), stop);
             var text = await output;
             await error;
             return JsonSerializer.Deserialize<OopzResult>(text, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? new(false, "Oopz 桌面脚本没有返回可用状态。", []);

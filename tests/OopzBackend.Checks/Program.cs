@@ -25,6 +25,7 @@ if (args is ["--inspect-public", var publicProfile])
 
 AccountRoleChecks.Run();
 AudioPacketChecks.Run();
+await DesktopLifecycleChecks.Run();
 
 var helpLines = ProjectionCommand.HelpText.Split('\n');
 Check(helpLines.Contains("%点播 片名 集数 |使用默认源点播") &&
