@@ -27,9 +27,23 @@ AccountRoleChecks.Run();
 AudioPacketChecks.Run();
 
 var helpLines = ProjectionCommand.HelpText.Split('\n');
-var helpCommands = new[] { "%暂停", "%播放", "%停止", "%下一部", "%点播 片名", "%腾讯点播 片名", "%B站点播 片名", "%帮助" };
-Check(helpLines.Length == helpCommands.Length + 1 && helpLines[0] == "Oopz放映员指令" &&
-    helpLines.Skip(1).Select(line => line.Split('：')[0]).SequenceEqual(helpCommands), "one command per help line");
+Check(helpLines.Contains("%点播 片名 集数 |使用默认源点播") &&
+    helpLines.Contains("%帮助 |显示帮助菜单") &&
+    helpLines.All(line => line.StartsWith('%') && line.Split(" |").Length == 2), "one pipe-delimited command per help line");
+Check(ProjectionCommand.Parse("％点播 凡人修仙传 ３８") is { Title: "凡人修仙传", Episode: 38 }, "numeric episode is separate from search title");
+Check(ProjectionCommand.Parse("%腾讯点播 蜘蛛侠：英雄远征 原版") is { Title: "蜘蛛侠:英雄远征", Original: true, Site: "tencent" }, "original edition is separate from search title");
+Check(ProjectionCommand.Parse("%点播 \"速度与激情 7\"") is { Title: "速度与激情 7", Episode: null }, "quoted titles preserve numeric suffixes");
+Check(ProjectionCommand.Parse("%点播 https://www.bilibili.com/video/BV1234567890?p=38") is { Title: "https://www.bilibili.com/video/BV1234567890?p=38", Episode: null }, "direct link keeps its playback parameters");
+Check(ProjectionCommand.Parse("%下一部")?.Kind.ToString() == "Next" &&
+    ProjectionCommand.Parse("%下一集")?.Kind.ToString() == "NextEpisode", "queue advance and episode advance are distinct");
+Check(ProjectionCommand.Parse("%查看列队")?.Kind.ToString() == "Queue" &&
+    ProjectionCommand.Parse("%查看队列")?.Kind.ToString() == "Queue", "both queue spellings are accepted");
+Check(ProjectionRequest.QueueText("凡人修仙传 · 第 38 集", true,
+    [new("蜘蛛侠：英雄远征", "tencent", Original: true), new("凡人修仙传", "bili", Episode: 39)]) ==
+    "已暂停｜凡人修仙传 · 第 38 集\n待播列队\n1. 蜘蛛侠：英雄远征 · 原版 · 腾讯视频\n2. 凡人修仙传 · 第 39 集 · B 站",
+    "queue shows paused item and pending entries with source, edition, and episode");
+Check(ProjectionRequest.QueueText("", false, []) == "当前没有播放内容\n待播列队为空", "empty list has a clear reply");
+await PortableUpdateChecks.Run();
 
 using var signing = RSA.Create(2048);
 using var encryption = RSA.Create(2048);

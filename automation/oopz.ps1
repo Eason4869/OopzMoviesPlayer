@@ -2,6 +2,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $context = ConvertFrom-Json $env:OOPZ_PROJECTION_CONTEXT
+if ($context.action -eq 'self-check') { $context | Add-Member -NotePropertyName readOnly -NotePropertyValue $true -Force }
 $settings = $context.settings
 $stage = ''
 
@@ -113,7 +114,10 @@ public static class ProjectionDesktop {
     $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
     if (-not $engine) { throw 'Windows 未安装可用的文字识别语言。' }
     $numberEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('en-US'))
-    $client = Get-Process -Name oopz -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
+    $desktopSession = (Get-Process -Id $PID).SessionId
+    $client = Get-Process -Name oopz -ErrorAction SilentlyContinue | Where-Object {
+        $_.SessionId -eq $desktopSession -and $_.MainWindowHandle -ne 0
+    } | Select-Object -First 1
     if (-not $client) { throw '正在等待 Oopz 客户端窗口。' }
     $handle = $client.MainWindowHandle
     if ([ProjectionDesktop]::IsIconic($handle) -and -not $context.readOnly) {
@@ -383,6 +387,17 @@ public static class ProjectionDesktop {
 
     $toolbar = Region 0 0 (950*$layoutScale) (61*$layoutScale)
     $searchLabel = '搜索你感兴趣的域'
+    if ($context.action -eq 'self-check') {
+        $frame = Get-Frame
+        try {
+            $top = @(Read-Frame $frame $toolbar)
+            $search = Find-Line $top $searchLabel
+            if (-not $search) { throw '未识别到 Oopz 主界面的域搜索框，请确认客户端已登录并显示主界面。' }
+            if (-not (Find-Avatar $frame $search)) { throw '已识别域搜索框，请检查客户端顶部的本人头像是否可见。' }
+        } finally { $frame.Dispose() }
+        Reply $true '已识别 Oopz 主界面的域搜索框和本人头像。'
+        return
+    }
     $identityVerified = $false
     if ($context.action -in @('identity','share')) {
         $stage = '核验放映账号'

@@ -181,6 +181,11 @@ input::placeholder { color: #64746a; }
 .about-panel dl div { display: flex; gap: 8px; }
 .about-panel dd { font-weight: 620; }
 .about-panel a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.self-check-results { margin: 12px 0 0; padding: 0; list-style: none; }
+.self-check-results li { display: grid; grid-template-columns: minmax(10em, auto) 1fr; gap: 4px 14px; padding: 8px 0; overflow-wrap: anywhere; }
+.self-check-results li + li { border-top: 1px solid #e4ebe5; }
+.self-check-results span { color: var(--muted); }
+.update-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .notice { position: fixed; bottom: 20px; right: 24px; color: white; background: #214c3d; border-radius: 7px; max-width: min(560px, 85vw); padding: 10px 16px; box-shadow: 0 4px 12px #172d2b45; z-index: 5; }
 .notice.error { background: #7e292a; }
 .sr-only { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }

@@ -32,10 +32,15 @@ sealed class NativeAudioOutput : IDisposable
         Check(waveOutOpen(out device, uint.MaxValue, ref format, IntPtr.Zero, IntPtr.Zero, 0));
     }
 
-    public void Write(byte[] pcm, bool hasInput)
+    public void Write(byte[] pcm, bool hasInput, bool suppressOutput = false)
     {
         if (device == IntPtr.Zero) return;
         if (pcm.Length != 8192) throw new ArgumentException("Unexpected PCM block size.", nameof(pcm));
+        if (suppressOutput)
+        {
+            RecordPacket(pcm, hasInput);
+            return;
+        }
         while (queued.TryPeek(out var first) && (Marshal.PtrToStructure<Header>(first.Header).Flags & 1) != 0)
         {
             Release(first); queued.Dequeue();
@@ -52,19 +57,23 @@ sealed class NativeAudioOutput : IDisposable
             Check(waveOutPrepareHeader(device, header, HeaderSize)); prepared = true;
             Check(waveOutWrite(device, header, HeaderSize));
             queued.Enqueue((header, data));
-            Packets++; LastPacketUtc = DateTime.UtcNow;
-            if (hasInput)
-            {
-                InputPackets++;
-                for (var i = 0; i < pcm.Length; i += 2)
-                    if (BitConverter.ToInt16(pcm, i) != 0) { SignalPackets++; break; }
-            }
+            RecordPacket(pcm, hasInput);
         }
         catch
         {
             if (prepared) waveOutUnprepareHeader(device, header, HeaderSize);
             Marshal.FreeHGlobal(header); Marshal.FreeHGlobal(data); throw;
         }
+    }
+
+    void RecordPacket(byte[] pcm, bool hasInput)
+    {
+        Packets++;
+        LastPacketUtc = DateTime.UtcNow;
+        if (!hasInput) return;
+        InputPackets++;
+        for (var i = 0; i < pcm.Length; i += 2)
+            if (BitConverter.ToInt16(pcm, i) != 0) { SignalPackets++; break; }
     }
 
     void Release((IntPtr Header, IntPtr Data) block)

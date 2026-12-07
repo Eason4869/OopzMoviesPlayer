@@ -6,6 +6,33 @@ let noticeTimer;
 let receivedSettings = false;
 let domains = [];
 
+byId('run-self-check').onclick = () => send('self-check');
+byId('check-updates').onclick = () => send('check-updates');
+byId('install-update').onclick = () => send('install-update');
+
+function showSelfCheck({ running, checkedAt, items }) {
+  byId('run-self-check').disabled = running;
+  const time = checkedAt ? new Date(checkedAt).toLocaleString() : '';
+  byId('self-check-status').textContent = running ? '正在自检' : time ? '上次自检 ' + time : '等待自检';
+  byId('self-check-results').replaceChildren(...items.map(item => {
+    const row = document.createElement('li');
+    const name = document.createElement('strong');
+    const detail = document.createElement('span');
+    name.textContent = item.name + (item.ok ? ' · 通过' : ' · 待检查');
+    detail.textContent = item.detail;
+    row.append(name, detail);
+    return row;
+  }));
+}
+
+function showUpdate({ version, message, checking, available, canInstall }) {
+  byId('app-version').textContent = version;
+  byId('update-status').textContent = message;
+  byId('check-updates').disabled = checking;
+  byId('install-update').hidden = !available || !canInstall;
+  byId('install-update').disabled = checking;
+}
+
 function navigate(page) {
   for (const panel of document.querySelectorAll('.page')) panel.hidden = panel.id !== page;
   for (const link of document.querySelectorAll('nav [data-page]')) {
@@ -145,6 +172,8 @@ function notify(text, error) {
 bridge?.addEventListener('message', ({ data }) => {
   if (data.type === 'settings') updateSettings(data.value);
   if (data.type === 'status') updateStatus(data.value);
+  if (data.type === 'self-check') showSelfCheck(data.value);
+  if (data.type === 'update') showUpdate(data.value);
   if (data.type === 'path') byId('clientPath').value = data.value;
   if (data.type === 'directory') {
     if (data.value.ok && Array.isArray(data.value.domains)) domains = [];

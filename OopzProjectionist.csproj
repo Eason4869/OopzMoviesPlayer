@@ -6,11 +6,14 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>OopzMoviesPlayer</AssemblyName>
-    <Version>0.2.1</Version>
+    <Version>0.2.2</Version>
     <ApplicationIcon>ui/assets/app.ico</ApplicationIcon>
     <AssemblyTitle>Oopz放映员</AssemblyTitle>
     <Product>Oopz放映员</Product>
     <Description>Oopz 放映与视频源管理</Description>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(PublishSingleFile)' == 'true' and '$(SelfContained)' == 'true' and '$(RuntimeIdentifier)' == 'win-x64'">
+    <DefineConstants>$(DefineConstants);PORTABLE_BUILD</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="tests/**/*.cs" />

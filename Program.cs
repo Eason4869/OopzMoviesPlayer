@@ -9,6 +9,12 @@ using VideoSite = Site;
 static class Program
 {
     public static string ExecutablePath => Environment.ProcessPath ?? Application.ExecutablePath;
+    public static Version Version { get; } = typeof(Program).Assembly.GetName().Version ?? new(0, 0, 0);
+#if PORTABLE_BUILD
+    public static bool IsPortable => true;
+#else
+    public static bool IsPortable => false;
+#endif
     public static Icon BrandIcon { get; } = Icon.ExtractAssociatedIcon(ExecutablePath) ?? SystemIcons.Application;
     [STAThread]
     static void Main(string[] args)
@@ -24,7 +30,10 @@ static class Program
     }
 }
 
-sealed record LiveVerification(string Command, string? MediaUrl, bool AutoSend = false, bool AudioProbe = false);
+sealed record LiveVerification(string Command, string? MediaUrl, bool AutoSend = false, bool AudioProbe = false)
+{
+    public string Message => Command.TrimStart().StartsWith('%') ? Command : "%点播 " + Command;
+}
 
 sealed class Dashboard : Form
 {
@@ -37,7 +46,10 @@ sealed class Dashboard : Form
     readonly System.Windows.Forms.Timer timer = new() { Interval = 2700 };
     readonly NotifyIcon tray = new() { Text = "Oopz放映员", Icon = Program.BrandIcon };
     readonly Queue<ProjectionRequest> requests = new();
+    readonly Queue<(OopzChatAddress Address, string Text)> channelReplies = new();
     readonly OopzCredentialStore oopzCredentials;
+    readonly PortableUpdate updater = new();
+    readonly CancellationTokenSource lifetime = new();
     readonly bool browserDebuggingEnabled = Environment.GetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")?
         .Contains("--remote-debugging-", StringComparison.Ordinal) == true;
     BrowserWindow? player;
@@ -55,11 +67,21 @@ sealed class Dashboard : Form
     bool exitRequested;
     bool embeddedReady;
     bool discovering;
+    bool selfCheckStarted;
+    bool sendingReplies;
+    bool selfChecking;
+    DateTimeOffset? selfCheckedAt;
+    SelfCheckItem[] selfCheck = [];
+    bool updateChecked;
+    bool checkingUpdate;
+    PortableUpdateRelease? availableUpdate;
+    string updateMessage = "等待检查更新";
     DateTimeOffset nextDiscovery;
     bool verificationClaimed;
     AppSettings? broadcastSettings;
     string service = "正在启动";
     string nowPlaying = "";
+    ProjectionRequest? currentRequest;
     CancellationTokenSource? playback;
     Task? starting;
     Task? ending;
@@ -102,7 +124,15 @@ sealed class Dashboard : Form
         timer.Tick += async (_, _) => await Tick();
         Resize += (_, _) => { if (WindowState == FormWindowState.Minimized) Hide(); };
         FormClosing += CloseDashboard;
-        FormClosed += async (_, _) => { tray.Dispose(); menu.Dispose(); timer.Dispose(); playback?.Cancel(); player?.Close(); await backend.DisposeAsync(); };
+        FormClosed += async (_, _) =>
+        {
+            closing = true;
+            lifetime.Cancel();
+            updater.Dispose();
+            lifetime.Dispose();
+            tray.Dispose(); menu.Dispose(); timer.Dispose(); playback?.Cancel(); player?.Close();
+            await backend.DisposeAsync();
+        };
     }
 
     void RestoreDashboard() { Show(); WindowState = FormWindowState.Maximized; Activate(); }
@@ -158,7 +188,19 @@ sealed class Dashboard : Form
             var root = message.RootElement;
             switch (Read(root, "action"))
             {
-                case "init": SendSettings(); SendStatus(); break;
+                case "init":
+                    SendSettings(); SendStatus(); SendSelfCheck(); SendUpdate();
+                    if (verification is null && !selfCheckStarted)
+                    {
+                        selfCheckStarted = true;
+                        _ = RunSelfCheck();
+                    }
+                    if (verification is null && !updateChecked)
+                    {
+                        updateChecked = true;
+                        _ = CheckForUpdates(automatic: true);
+                    }
+                    break;
                 case "save":
                     var next = (root.GetProperty("settings").Deserialize<AppSettings>(Json) ?? settings).Validate();
                     if (next.Domain != settings.Domain || next.TextChannel != settings.TextChannel)
@@ -236,6 +278,9 @@ sealed class Dashboard : Form
                     Submit(new(request.Trim(), string.IsNullOrEmpty(chosen) ? settings.Site : chosen, Read(root, "mode") == "preview"));
                     break;
                 case "stop": await Stop(clearQueue: true); break;
+                case "self-check": await RunSelfCheck(); break;
+                case "check-updates": await CheckForUpdates(automatic: false); break;
+                case "install-update": await InstallUpdate(); break;
                 case "refresh": await Tick(); SendStatus(); break;
             }
         }
@@ -247,13 +292,144 @@ sealed class Dashboard : Form
 
     void SendSettings() => Send("settings", new { settings, configured = settings.Configured, startupEnabled = WindowsStartup.IsEnabled() });
 
+    void SendUpdate() => Send("update", new { version = Program.Version.ToString(3), message = updateMessage,
+        checking = checkingUpdate, available = availableUpdate is not null, canInstall = Program.IsPortable });
+
+    async Task CheckForUpdates(bool automatic)
+    {
+        if (closing || checkingUpdate) return;
+        checkingUpdate = true;
+        updateMessage = "正在检查更新";
+        SendUpdate();
+        var token = lifetime.Token;
+        try
+        {
+            if (automatic && PortableUpdate.TakeFailure(files.Root) is { } failure)
+                Send("error", failure);
+            availableUpdate = await updater.CheckAsync(Program.Version, token);
+            if (closing || token.IsCancellationRequested) return;
+            updateMessage = availableUpdate is null ? "当前已是最新版本" : $"可更新到 {availableUpdate.Tag}";
+            if (availableUpdate is not null)
+            {
+                if (!Program.IsPortable) updateMessage += "。请通过 GitHub 下载便携版。";
+                else if (automatic && !Visible) tray.ShowBalloonTip(4500, Text, updateMessage, ToolTipIcon.Info);
+                else if (automatic) Send("notice", updateMessage + "，可在设置中下载。");
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) { updateMessage = $"检查更新失败。{error.Message}"; }
+        finally
+        {
+            checkingUpdate = false;
+            if (!closing) SendUpdate();
+        }
+    }
+
+    bool CanRestartForUpdate => !busy && !broadcast && ending is null && requests.Count == 0 &&
+        (currentRequest is null || player is null || player.IsDisposed) && !authenticating;
+
+    async Task InstallUpdate()
+    {
+        if (closing || checkingUpdate || !Program.IsPortable || availableUpdate is not { } release) return;
+        if (!CanRestartForUpdate)
+        {
+            updateMessage = "请在放映结束、列队清空后更新。";
+            SendUpdate();
+            return;
+        }
+        checkingUpdate = true;
+        try
+        {
+            if (MessageBox.Show(this, $"下载 {release.Tag} 并重启 Oopz 放映员？", Text,
+                MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK || closing) return;
+            if (!CanRestartForUpdate)
+            {
+                updateMessage = "请在放映结束、列队清空后更新。";
+                return;
+            }
+            updateMessage = $"正在下载并校验 {release.Tag}";
+            SendUpdate();
+            var token = lifetime.Token;
+            using var staged = await updater.StageAsync(release, Program.ExecutablePath, token);
+            if (closing || token.IsCancellationRequested) return;
+            if (!CanRestartForUpdate)
+            {
+                updateMessage = "检测到放映活动，请结束后再更新。";
+                return;
+            }
+            staged.Launch(files.Root);
+            closing = true;
+            exitRequested = true;
+            timer.Stop();
+            Close();
+        }
+        catch (OperationCanceledException) when (closing) { }
+        catch (Exception error) { updateMessage = $"更新失败。{error.Message}"; }
+        finally
+        {
+            checkingUpdate = false;
+            if (!closing) SendUpdate();
+        }
+    }
+
+    void SendSelfCheck() => Send("self-check", new { running = selfChecking, checkedAt = selfCheckedAt, items = selfCheck });
+
+    async Task RunSelfCheck()
+    {
+        if (selfChecking || closing) return;
+        selfChecking = true;
+        SendSelfCheck();
+        var scope = settings;
+        try
+        {
+            var path = OopzDesktop.Find(scope);
+            var pathReady = File.Exists(path) && Path.GetFileName(path).ToLowerInvariant() is "oopz-runner.exe" or "oopz.exe";
+            var processReady = OopzDesktop.HasProcess;
+            var windowReady = OopzDesktop.IsRunning;
+            var items = new List<SelfCheckItem>
+            {
+                new("客户端路径", pathReady, pathReady ? path : "未找到有效路径。请在 Oopz 管理中设置客户端路径。"),
+                new("客户端进程", processReady, processReady ? "当前 Windows 会话中已检测到 Oopz。" : "当前 Windows 会话中尚未启动 Oopz。"),
+                new("客户端窗口", windowReady, windowReady ? "已找到客户端主窗口。" : "请打开 Oopz 主窗口。")
+            };
+            if (windowReady)
+            {
+                try
+                {
+                    var recognized = await OopzDesktop.Run("self-check", scope, readOnly: true);
+                    items.Add(new("客户端界面识别", recognized.Ok, recognized.Message));
+                }
+                catch (Exception error) { items.Add(new("客户端界面识别", false, error.Message)); }
+            }
+            else items.Add(new("客户端界面识别", false, "打开客户端主窗口后可重新识别。"));
+
+            var bound = !string.IsNullOrEmpty(scope.BroadcastAccountId);
+            var sameAccount = bound && scope.BroadcastAccountId == backend.AccountId;
+            items.Add(new("放映账号绑定", bound && !sameAccount, sameAccount ? "放映账号与指令账号相同，请切换账号。"
+                : bound ? "已保存放映账号。实际登录账号会在开播前核验。" : "请在 Oopz 管理中识别并绑定客户端账号。"));
+            items.Add(new("指令账号连接", backend.Connected, backend.Connected ? "已连接指令频道。" : backend.Status));
+            var channel = scope.ChatAddress is { } address && backend.Directory.Find(scope.Domain, scope.TextChannel) == address;
+            items.Add(new("文字频道", channel, channel ? "已确认保存的域和文字频道。"
+                : scope.Configured ? "等待指令账号连接并核对频道。" : "请先配置放映域、文字频道和语音频道。"));
+            items.Add(new("放映语音频道", scope.Configured, scope.Configured ? $"已配置 {scope.VoiceChannel}。" : "请设置放映语音频道。"));
+            selfCheck = [.. items];
+        }
+        catch (Exception error) { selfCheck = [new("运行自检", false, error.Message)]; }
+        finally
+        {
+            selfCheckedAt = DateTimeOffset.Now;
+            selfChecking = false;
+            if (!closing && !IsDisposed) SendSelfCheck();
+        }
+    }
+
     async Task Tick()
     {
         if (scanning || closing) return;
         scanning = true;
         try
         {
-            if (broadcast && ending is null && (player is null || player.IsDisposed ||
+            if (broadcast && !busy && ending is null && (player is null || player.IsDisposed ||
                 ((!settings.ContinueBilibili || currentSite != VideoSite.Bili || requests.Count > 0) && !paused && await player.Ended())))
                 await Stop();
             StartNext();
@@ -284,7 +460,7 @@ sealed class Dashboard : Form
             {
                 // Only the explicit --verify-send diagnostic may emit a test command.
                 verificationMessageId = "pending";
-                verificationMessageId = await backend.Send(target, verification.Command == "%帮助" ? "%帮助" : "%点播 " + verification.Command);
+                verificationMessageId = await backend.Send(target, verification.Message);
                 Proof("发送测试指令", verificationMessageId);
             }
             var received = backend.Drain(target);
@@ -301,12 +477,18 @@ sealed class Dashboard : Form
             }
             if (verification is not null && !verificationClaimed)
             {
-                var exact = received.Where(item => !verification.AutoSend || item.Id == verificationMessageId).Select(item => ProjectionCommand.Parse(item.Text)).FirstOrDefault(item => item?.Kind == CommandKind.Request && EquivalentCommand(item.Title, verification.Command));
+                var wanted = ProjectionCommand.Parse(verification.Message);
+                var exact = received.Where(item => !verification.AutoSend || item.Id == verificationMessageId)
+                    .Select(item => ProjectionCommand.Parse(item.Text))
+                    .FirstOrDefault(item => item?.Kind == CommandKind.Request && wanted?.Kind == CommandKind.Request &&
+                        EquivalentCommand(item.Title, wanted.Title) && item.Episode == wanted.Episode &&
+                        item.Original == wanted.Original && (wanted.Site is null || item.Site == wanted.Site));
                 if (exact is not null)
                 {
                     verificationClaimed = true;
                     Proof("识别指定点播", exact.Title);
-                    Submit(new(exact.Title, exact.Site ?? settings.Site, VerifiedUrl: verification.MediaUrl, RequireSite: exact.Site is not null));
+                    Submit(new(exact.Title, exact.Site ?? settings.Site, VerifiedUrl: verification.MediaUrl,
+                        RequireSite: exact.Site is not null, Episode: exact.Episode, Original: exact.Original));
                     return;
                 }
                 Proof("等待指定点播", verification.Command);
@@ -315,7 +497,7 @@ sealed class Dashboard : Form
             }
             foreach (var message in received)
             {
-                if (scope != settings) break;
+                if (scope != settings || closing) break;
                 if (ProjectionCommand.Parse(message.Text) is not { } command) continue;
                 try { await HandleCommand(command, scope, message.Address); }
                 catch (Exception error) { service = error.Message; Send("error", service); }
@@ -332,15 +514,30 @@ sealed class Dashboard : Form
         switch (command.Kind)
         {
             case CommandKind.Request:
-                Enqueue(new(command.Title, command.Site ?? scope.Site, RequireSite: command.Site is not null));
-                StartNext();
+                RequestFromChat(command, scope, address);
                 break;
             case CommandKind.Pause: await SetPaused(true); break;
             case CommandKind.Resume: await SetPaused(false); break;
             case CommandKind.Stop: await Stop(clearQueue: true); break;
             case CommandKind.Next: await Stop(); StartNext(); break;
+            case CommandKind.NextEpisode:
+                if (busy || ending is not null)
+                {
+                    ReplyInChannel(address, "播放器正在处理上一条指令，请稍后再切集。");
+                    break;
+                }
+                if (currentRequest is not { } request || player is not { IsDisposed: false } window)
+                {
+                    ReplyInChannel(address, "当前没有可以切集的播放内容。");
+                    break;
+                }
+                starting = SwitchEpisode(address, request, window);
+                break;
+            case CommandKind.Queue:
+                ReplyInChannel(address, ProjectionRequest.QueueText(nowPlaying, paused, requests));
+                break;
             case CommandKind.Help:
-                if (scope.ChatAddress != address || backend.Directory.Find(scope.Domain, scope.TextChannel) != address)
+                if (!CanReply(address))
                     throw new InvalidOperationException("帮助回复目标已改变，未发送。");
                 var receipt = await backend.Send(address, ProjectionCommand.HelpText);
                 Proof("帮助发送回执", receipt);
@@ -349,6 +546,61 @@ sealed class Dashboard : Form
                 Send("notice", confirmed ? "已确认帮助回复出现在目标文字频道。" : "帮助已获发送回执，频道回读尚未确认。");
                 break;
         }
+    }
+
+    bool CanReply(OopzChatAddress address) => !closing && settings.ChatAddress == address &&
+        backend.Directory.Find(settings.Domain, settings.TextChannel) == address;
+
+    void ReplyInChannel(OopzChatAddress address, string message)
+    {
+        if (!CanReply(address)) return;
+        if (channelReplies.Count >= 64)
+        {
+            Send("error", "频道回复正在积压，请稍后重试。");
+            return;
+        }
+        channelReplies.Enqueue((address, message));
+        if (!sendingReplies) _ = SendChannelReplies();
+    }
+
+    async Task SendChannelReplies()
+    {
+        sendingReplies = true;
+        var token = lifetime.Token;
+        try
+        {
+            while (!closing && channelReplies.TryDequeue(out var reply))
+            {
+                if (!CanReply(reply.Address)) continue;
+                try { await backend.Send(reply.Address, reply.Text, token); }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+                catch (Exception error) { if (!closing) Send("error", $"频道回复失败。{error.Message}"); }
+            }
+        }
+        finally { sendingReplies = false; }
+    }
+
+    void RequestFromChat(ProjectionCommand command, AppSettings scope, OopzChatAddress address)
+    {
+        ProjectionRequest request;
+        try
+        {
+            var resolved = VideoSite.Resolve(command.Title, command.Site ?? scope.Site);
+            if (command.Site is not null && command.Site != resolved.Site.Key)
+                throw new InvalidOperationException("播放链接与指令指定的视频来源不符。");
+            request = new(command.Title, resolved.Site.Key, RequireSite: command.Site is not null,
+                Episode: command.Episode, Original: command.Original, ReplyTo: address);
+            Enqueue(request);
+        }
+        catch (InvalidOperationException error)
+        {
+            ReplyInChannel(address, error.Message);
+            return;
+        }
+        var position = requests.Count;
+        var startsNow = ending is null && !busy && !broadcast && position == 1;
+        ReplyInChannel(address, (startsNow ? "正在准备播放" : $"已加入列队第 {position} 位") + $"｜{request.DisplayName()}");
+        StartNext();
     }
 
     async Task ConfigureOopzCredentials()
@@ -435,6 +687,7 @@ sealed class Dashboard : Form
         playback = new CancellationTokenSource();
         var token = playback.Token;
         nowPlaying = "";
+        currentRequest = null;
         paused = false;
         service = request.Preview ? "正在打开播放器" : "正在准备放映";
         SendStatus();
@@ -447,36 +700,34 @@ sealed class Dashboard : Form
             }
             var resolved = VideoSite.Resolve(request.VerifiedUrl ?? request.Title, request.Site);
             if (request.RequireSite && resolved.Site.Key != request.Site) throw new InvalidOperationException("播放链接与指令指定的视频来源不符。");
-            if (player is null || player.IsDisposed || currentSite != resolved.Site)
+            BrowserWindow window;
+            PlayerPlayback result;
+            try { (window, result) = await PreparePlayer(request, resolved, token); }
+            catch (PlaybackSelectionException) when (request.Original && resolved.Search && !request.RequireSite)
             {
-                player?.Close();
-                player = new BrowserWindow(files, resolved.Site, login: false);
-                player.AudioFailed += error =>
-                {
-                    if (closing) return;
-                    service = error; paused = true; Send("error", error); SendStatus();
-                };
-                currentSite = resolved.Site;
+                token.ThrowIfCancellationRequested();
+                var other = resolved.Site == VideoSite.Bili ? VideoSite.Tencent : VideoSite.Bili;
+                service = $"正在从 {other.Name} 查找原版";
+                SendStatus();
+                (window, result) = await PreparePlayer(request, VideoSite.Resolve(request.Title, other.Key), token);
             }
-            player.Show();
-            player.Activate();
-            await player.Open(resolved.Url);
-            var format = await player.Play(request.Title, resolved.Search, token);
+            var format = result.Format;
             Proof("开播和播放器全屏", format);
-            nowPlaying = request.Title;
+            nowPlaying = request.DisplayName(result.Episode.Length == 0 ? null : result.Episode);
+            currentRequest = request;
             service = format;
-            if (pauseOnStart && await player.SetPaused(true)) paused = true;
+            if (pauseOnStart && await window.SetPaused(true)) paused = true;
             token.ThrowIfCancellationRequested();
             if (!request.Preview)
             {
-                if (!await player.SetPaused(true)) throw new InvalidOperationException("未能在共享前暂停视频，已暂停共享步骤。");
+                if (!await window.SetPaused(true)) throw new InvalidOperationException("未能在共享前暂停视频，已暂停共享步骤。");
                 paused = true;
                 Proof("等待共享", "视频已暂停，保留播放全屏");
                 await OopzDesktop.EnsureWindow(scope, token);
                 // Keep the fullscreen source rendered while exposing the desktop controls.
                 // Minimizing it can make Oopz omit the window from its source list.
-                player.SendToBack();
-                var share = await Desktop("share", scope, player.Handle, token, locateDomain: true);
+                window.SendToBack();
+                var share = await Desktop("share", scope, window.Handle, token, locateDomain: true);
                 if (!share.Ok) throw new InvalidOperationException(share.Message);
                 Proof("进房并共享", share.Message);
                 broadcast = true;
@@ -507,23 +758,116 @@ sealed class Dashboard : Form
             token.ThrowIfCancellationRequested();
             if (paused != pauseOnStart)
             {
-                if (!await player.SetPaused(pauseOnStart)) throw new InvalidOperationException("共享已启动，但播放器未能恢复播放。");
+                if (!await window.SetPaused(pauseOnStart)) throw new InvalidOperationException("共享已启动，但播放器未能恢复播放。");
                 paused = pauseOnStart;
                 Proof("共享后播放", paused ? "按指令保持暂停" : "已自动继续播放");
             }
             Send("notice", request.Preview ? "已打开全屏播放器" : "Oopz 已开始共享桌面播放器");
+            if (request.ReplyTo is { } replyTo) ReplyInChannel(replyTo, $"已开播｜{nowPlaying} · {format}");
             if (verification is { AutoSend: true } && scope.ChatAddress is { } address)
                 Proof("共享中发送帮助测试", await backend.Send(address, "%帮助"));
         }
         catch (OperationCanceledException) { service = "放映已取消"; }
         catch (Exception error)
         {
-            if (!broadcast && verification is null) { player?.Close(); player = null; nowPlaying = ""; }
+            if (!broadcast && verification is null) { player?.Close(); player = null; nowPlaying = ""; currentRequest = null; }
             service = error.Message;
             Proof("链路中断", service);
             Send("error", service);
+            if (!token.IsCancellationRequested && request.ReplyTo is { } replyTo)
+                ReplyInChannel(replyTo, error is PlaybackSelectionException ? error.Message
+                    : $"未能开始放映｜{request.DisplayName()}。请在放映员窗口查看原因。");
         }
         finally { playback.Dispose(); playback = null; busy = false; SendStatus(); }
+    }
+
+    async Task<(BrowserWindow Window, PlayerPlayback Result)> PreparePlayer(ProjectionRequest request,
+        (VideoSite Site, Uri Url, bool Search) resolved, CancellationToken token)
+    {
+        if (player is null || player.IsDisposed || currentSite != resolved.Site)
+        {
+            player?.Close();
+            player = new BrowserWindow(files, resolved.Site, login: false);
+            player.FormClosed += (closed, _) =>
+            {
+                if (!ReferenceEquals(player, closed) || busy || currentRequest?.Preview != true) return;
+                player = null; currentRequest = null; nowPlaying = ""; paused = false; SendStatus();
+            };
+            player.AudioFailed += error =>
+            {
+                if (closing) return;
+                service = error; paused = true; Send("error", error); SendStatus();
+            };
+            currentSite = resolved.Site;
+        }
+        var window = player;
+        window.Show();
+        window.Activate();
+        await window.Open(resolved.Url, stop: token);
+        return (window, await window.Play(request, resolved.Search, resolved.Url, token));
+    }
+
+    async Task SwitchEpisode(OopzChatAddress address, ProjectionRequest request, BrowserWindow window)
+    {
+        busy = true;
+        pauseOnStart = paused;
+        playback = new CancellationTokenSource();
+        var token = playback.Token;
+        var switching = false;
+        var keepCover = false;
+        try
+        {
+            var choice = await window.FindNextEpisode(request.Original);
+            token.ThrowIfCancellationRequested();
+            if (choice is null)
+            {
+                await ApplyPauseIntent();
+                ReplyInChannel(address, "当前播放源没有可用的下一集。");
+                return;
+            }
+            switching = true;
+            service = "正在切换下一集";
+            SendStatus();
+            window.ShowTransition(true);
+            var result = await window.SwitchEpisode(choice, request.Original, token);
+            paused = false;
+            await ApplyPauseIntent();
+            token.ThrowIfCancellationRequested();
+            nowPlaying = request.DisplayName(result.Episode);
+            service = result.Format;
+            window.ShowTransition(false);
+            ReplyInChannel(address, $"已切到下一集｜{nowPlaying}" + (paused ? "（已暂停）" : ""));
+        }
+        catch (Exception) when (token.IsCancellationRequested) { keepCover = switching; }
+        catch (Exception error)
+        {
+            service = error.Message;
+            if (switching)
+            {
+                try { paused = await window.SetPaused(true); }
+                catch (Exception) { paused = false; }
+                keepCover = !paused;
+                nowPlaying = request.DisplayName("") + "（切集未确认）";
+            }
+            Send("error", service);
+            ReplyInChannel(address, "切换下一集失败，请在放映员窗口查看原因。");
+        }
+        finally
+        {
+            if (!window.IsDisposed && !keepCover) window.ShowTransition(false);
+            playback.Dispose(); playback = null; busy = false; SendStatus();
+        }
+
+        async Task ApplyPauseIntent()
+        {
+            while (paused != pauseOnStart)
+            {
+                token.ThrowIfCancellationRequested();
+                var requested = pauseOnStart;
+                if (!await window.SetPaused(requested)) throw new InvalidOperationException("未能设定切集后的播放状态。");
+                paused = requested;
+            }
+        }
     }
 
     async Task Stop(bool clearQueue = false)
@@ -557,6 +901,7 @@ sealed class Dashboard : Form
         player?.Close();
         player = null;
         nowPlaying = "";
+        currentRequest = null;
         paused = false;
         service = "放映已结束";
     }
@@ -582,6 +927,7 @@ sealed class Dashboard : Form
 
 sealed record OopzDomain(string Id, string Name, string[] TextChannels, string[] VoiceChannels);
 sealed record OopzResult(bool Ok, string Message, string[] Commands, OopzDomain[]? Domains = null, string? AccountId = null);
+sealed record SelfCheckItem(string Name, bool Ok, string Detail);
 
 static class OopzDesktop
 {
@@ -714,7 +1060,7 @@ static class OopzDesktop
         var error = process.StandardError.ReadToEndAsync();
         try
         {
-            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(action == "scan" ? 12 : 35));
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(action is "scan" or "self-check" ? 12 : 35));
             var text = await output;
             await error;
             return JsonSerializer.Deserialize<OopzResult>(text, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? new(false, "Oopz 桌面脚本没有返回可用状态。", []);

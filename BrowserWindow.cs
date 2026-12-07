@@ -3,14 +3,20 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 using VideoSite = Site;
 
+sealed record PlayerMedia(Uri Url, string Episode);
+sealed record PlayerPlayback(string Format, string Episode);
+sealed class PlaybackSelectionException(string message) : InvalidOperationException(message);
+
 sealed class BrowserWindow : Form
 {
     readonly AppFiles files;
     readonly Site site;
     readonly bool login;
     readonly WebView2 view = new() { Dock = DockStyle.Fill };
+    readonly Panel transition = new() { Dock = DockStyle.Fill, BackColor = Color.Black, Visible = false };
     bool full;
-    string? activeMediaPath;
+    bool selectOriginalAudioEachEpisode;
+    string? activeMedia;
     string audioToken = Guid.NewGuid().ToString("N");
     readonly System.Windows.Forms.Timer audioTimer = new() { Interval = 1000 };
     NativeAudioOutput? audio;
@@ -31,6 +37,8 @@ sealed class BrowserWindow : Form
         KeyPreview = true;
         KeyDown += (_, e) => { if (e.KeyCode == Keys.Escape && full) FullScreen(false); };
         Controls.Add(view);
+        Controls.Add(transition);
+        transition.BringToFront();
         audioTimer.Tick += async (_, _) =>
         {
             if (checkingAudio || audio is null || browserClosed || IsDisposed || view.CoreWebView2 is null) return;
@@ -64,13 +72,14 @@ sealed class BrowserWindow : Form
         };
     }
 
-    public async Task Open(Uri address, bool freshDocument = false)
+    public async Task Open(Uri address, bool freshDocument = false, CancellationToken stop = default)
     {
-        activeMediaPath = null;
+        stop.ThrowIfCancellationRequested();
+        if (!site.Allows(address, login)) throw new InvalidOperationException("该地址不属于当前视频源。");
+        activeMedia = null;
         audioTimer.Stop();
         audioToken = Guid.NewGuid().ToString("N");
         audio?.Reset();
-        if (!site.Allows(address, login)) throw new InvalidOperationException("该地址不属于当前视频源。");
         if (view.CoreWebView2 is null)
         {
             _ = view.Handle;
@@ -93,7 +102,7 @@ sealed class BrowserWindow : Form
             try
             {
                 view.CoreWebView2.Navigate(url);
-                if (!await completion.Task.WaitAsync(TimeSpan.FromSeconds(35))) throw new InvalidOperationException("网页加载失败，请检查网络和登录状态。");
+                if (!await completion.Task.WaitAsync(TimeSpan.FromSeconds(35), stop)) throw new InvalidOperationException("网页加载失败，请检查网络和登录状态。");
             }
             finally { view.CoreWebView2.NavigationCompleted -= Navigated; }
         }
@@ -134,9 +143,9 @@ sealed class BrowserWindow : Form
     bool CanNavigate(string raw) => login && raw == "about:blank" || Uri.TryCreate(raw, UriKind.Absolute, out var address) &&
         site.Allows(address, login);
 
-    async Task<JsonElement> Run(string action, string argument = "")
+    async Task<JsonElement> Run(string action, string argument = "", int? episode = null, bool original = false, bool next = false)
     {
-        var inputs = JsonSerializer.Serialize(new { action, argument, site = site.Key });
+        var inputs = JsonSerializer.Serialize(new { action, argument, site = site.Key, episode, original, next });
         return await Evaluate($"({automation})({inputs})");
     }
 
@@ -151,31 +160,115 @@ sealed class BrowserWindow : Form
         return JsonSerializer.SerializeToElement<object?>(null);
     }
 
-    public async Task<string> Play(string request, bool search, CancellationToken stop)
+    public async Task<PlayerPlayback> Play(ProjectionRequest request, bool search, Uri requestedUrl, CancellationToken stop)
     {
+        var originalConfirmed = false;
         if (search)
         {
             var selected = false;
             for (var attempt = 0; attempt < 8; attempt++)
             {
                 await Task.Delay(1000, stop);
-                var result = await Run("select", request);
-                if (result.ValueKind == JsonValueKind.String && result.GetString() == "selected") { selected = true; break; }
+                var result = await Run("select", request.Title, request.Episode, request.Original);
+                if (result.ValueKind != JsonValueKind.String || result.GetString() is not ("selected" or "selected-original")) continue;
+                originalConfirmed = result.GetString() == "selected-original";
+                selected = true;
+                break;
             }
-            if (!selected) throw new InvalidOperationException("未找到相关视频。可以换一个片名或使用播放链接。");
+            if (!selected) throw new PlaybackSelectionException(request.Original
+                ? "当前视频源未找到可确认的原版，可能需要切换视频源或使用原版链接。"
+                : "未找到相关视频。可以换一个片名或使用播放链接。");
             await Task.Delay(2500, stop);
         }
+        var label = "";
+        var expectedMedia = SpecificMediaKey(search ? view.Source : requestedUrl);
+        if (request.Episode is not null || request.Original && !originalConfirmed)
+        {
+            PlayerMedia? choice = null;
+            for (var attempt = 0; attempt < 7 && choice is null; attempt++)
+            {
+                stop.ThrowIfCancellationRequested();
+                choice = await FindMedia(request.Episode, request.Original && !originalConfirmed);
+                if (choice is null && attempt < 6) await Task.Delay(800, stop);
+            }
+            if (choice is null && request.Episode is { } episode)
+            {
+                if (request.Original)
+                    throw new PlaybackSelectionException($"当前视频源未找到可确认的第 {episode} 集原版。");
+                throw new PlaybackSelectionException($"当前视频源找不到第 {episode} 集。");
+            }
+            if (choice is not null)
+            {
+                await OpenSelectedMedia(choice, stop);
+                expectedMedia = MediaKey(choice.Url);
+                originalConfirmed = request.Original;
+                label = choice.Episode;
+            }
+        }
+        selectOriginalAudioEachEpisode = request.Original && !originalConfirmed;
+        return new(await PlayMedia(stop, expectedMedia, selectOriginalAudioEachEpisode, request.Original), label);
+    }
+
+    public async Task<PlayerMedia?> FindNextEpisode(bool original) => await FindMedia(next: true, original: original);
+
+    async Task<PlayerMedia?> FindMedia(int? episode = null, bool original = false, bool next = false)
+    {
+        var choice = await Run("media-choice", episode: episode, original: original, next: next);
+        if (choice.ValueKind != JsonValueKind.Object || !choice.TryGetProperty("url", out var url) ||
+            !Uri.TryCreate(url.GetString(), UriKind.Absolute, out var address) || !site.Allows(address, login: false)) return null;
+        var direct = VideoSite.Resolve(address.AbsoluteUri, site.Key);
+        return direct.Site != site || direct.Search ? null : new(address, choice.GetProperty("label").GetString() ?? "");
+    }
+
+    public async Task<PlayerPlayback> SwitchEpisode(PlayerMedia choice, bool original, CancellationToken stop)
+    {
+        await OpenSelectedMedia(choice, stop);
+        return new(await PlayMedia(stop, MediaKey(choice.Url), selectOriginalAudioEachEpisode, original), choice.Episode);
+    }
+
+    public void ShowTransition(bool show)
+    {
+        transition.Visible = show;
+        if (show) transition.BringToFront();
+    }
+
+    async Task OpenSelectedMedia(PlayerMedia choice, CancellationToken stop)
+    {
+        var expected = MediaKey(choice.Url);
+        if (MediaKey(view.Source) == expected) return;
+        await Open(choice.Url, stop: stop);
+        if (MediaKey(view.Source) != expected)
+            throw new PlaybackSelectionException("视频源未打开指定的播放内容，请检查片源和登录权限。");
+    }
+
+    void VerifyMedia(string? expected)
+    {
+        if (expected is not null && MediaKey(view.Source) != expected)
+            throw new PlaybackSelectionException("视频源未打开指定的播放内容，请检查片源和登录权限。");
+    }
+
+    async Task<string> PlayMedia(CancellationToken stop, string? expectedMedia, bool requireOriginalAudio, bool originalRequested)
+    {
         for (var attempt = 0; attempt < 23; attempt++)
         {
             stop.ThrowIfCancellationRequested();
+            VerifyMedia(expectedMedia);
             var first = await Run("state");
             if (Playing(first)) break;
             // Let a site's normal advertisement or login prompt resolve before touching programme controls.
             if (attempt is 1 or 12 && !Flag(first, "ad")) await Run("play");
+            if (requireOriginalAudio && attempt == 7)
+                throw new PlaybackSelectionException("当前视频源未标明原版，也未能核对原声音轨。");
             if (attempt == 22) throw new InvalidOperationException(site.Name + "未确认正片开播，请检查登录、片源或会员权限。");
             await Task.Delay(2650, stop);
         }
+        VerifyMedia(expectedMedia);
+        if (originalRequested && !requireOriginalAudio && (await Run("dubbed-edition")).ValueKind == JsonValueKind.True)
+            throw new PlaybackSelectionException("视频源打开了配音版，未确认原版。");
+        if (requireOriginalAudio && (await Run("original-audio")).ValueKind != JsonValueKind.True)
+            throw new PlaybackSelectionException("当前视频源未标明原版，也未识别到原声音轨。请切换视频源或使用原版链接。");
         await PreferQuality(stop);
+        VerifyMedia(expectedMedia);
         await Run("sound");
         audio ??= new NativeAudioOutput();
         audioError = null;
@@ -203,7 +296,8 @@ sealed class BrowserWindow : Form
         if (Flag(secondSample, "muted") || Number(secondSample, "volume") <= 0)
             throw new InvalidOperationException("播放器仍处于静音状态，已暂停共享步骤。");
         await Run("arm-end");
-        activeMediaPath = view.Source?.AbsolutePath;
+        VerifyMedia(expectedMedia);
+        activeMedia = MediaKey(view.Source);
         var height = Number(secondSample, "height");
         var format = height > 0 ? $"{site.Name} · {height:0}p" : site.Name;
         return audio.SignalPackets > signalPackets ? format : format + " · 音频信号待确认";
@@ -232,7 +326,7 @@ sealed class BrowserWindow : Form
     {
         if (audio is null || !Uri.TryCreate(e.Source, UriKind.Absolute, out var origin) || !site.Allows(origin, login: false)) return;
         if (!NativeAudioPacket.TryParse(e.WebMessageAsJson, audioToken, out var bytes, out var hasInput)) return;
-        try { audio.Write(bytes, hasInput); }
+        try { audio.Write(bytes, hasInput, suppressOutput: transition.Visible); }
         catch (InvalidOperationException) { audioError = "播放器本地音频输出失败。"; }
     }
 
@@ -259,8 +353,35 @@ sealed class BrowserWindow : Form
     static bool Playing(JsonElement value) => Flag(value, "playing") && !Flag(value, "ad");
     public async Task<bool> SetPaused(bool pause) => (pause || audioError is null) &&
         (await Run(pause ? "pause" : "resume")).ValueKind == JsonValueKind.True;
-    public async Task<bool> Ended() => activeMediaPath is not null && view.CoreWebView2 is not null &&
-        (view.Source?.AbsolutePath != activeMediaPath || Flag(await Run("state"), "ended"));
+    public async Task<bool> Ended() => activeMedia is not null && view.CoreWebView2 is not null &&
+        (MediaKey(view.Source) != activeMedia || Flag(await Run("state"), "ended"));
+    static string? SpecificMediaKey(Uri? address)
+    {
+        if (address is null) return null;
+        var path = address.AbsolutePath;
+        return path.StartsWith("/video/", StringComparison.Ordinal) || path.StartsWith("/bangumi/play/ep", StringComparison.Ordinal) ||
+            TencentVideoId(path) is not null ? MediaKey(address) : null;
+    }
+
+    static string? MediaKey(Uri? address)
+    {
+        if (address is null) return null;
+        var path = address.AbsolutePath.TrimEnd('/');
+        if (TencentVideoId(path) is { } id) return "tencent:" + id;
+        if (path.StartsWith("/video/", StringComparison.Ordinal))
+        {
+            var part = address.Query.TrimStart('?').Split('&').FirstOrDefault(value => value.StartsWith("p=", StringComparison.Ordinal));
+            return path + "?" + (part ?? "p=1");
+        }
+        return path;
+    }
+
+    static string? TencentVideoId(string path)
+    {
+        var parts = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return (parts is ["x", "cover", _, _] or ["x", "page", _]) &&
+            parts[^1].EndsWith(".html", StringComparison.Ordinal) ? parts[^1][..^5] : null;
+    }
     static bool Flag(JsonElement value, string name) => value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var item) && item.ValueKind == JsonValueKind.True;
     static double Number(JsonElement value, string name) => value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var item) && item.TryGetDouble(out var number) ? number : 0;
 
