@@ -36,7 +36,37 @@ static class DesktopLifecycleChecks
         {
             Assert(error.Message.Contains("stop failed") && error.Message.Contains("exit failed"), "preserve both cleanup failures");
         }
+        actions.Clear();
+        await OopzDesktop.WithSelfCheckClient(opened => { actions.Add("open"); opened(); return Task.CompletedTask; },
+            started => { actions.Add(started ? "inspect cold" : "inspect existing"); return Task.CompletedTask; },
+            () => { actions.Add("exit"); return Task.CompletedTask; });
+        Assert(actions.SequenceEqual(["open", "inspect cold", "exit"]), "self-check closes its own client after inspecting it");
+
+        actions.Clear();
+        await OopzDesktop.WithSelfCheckClient(_ => Task.CompletedTask,
+            started => { actions.Add(started ? "inspect cold" : "inspect existing"); return Task.CompletedTask; },
+            () => throw new Exception("Self-check closed a pre-existing client"));
+        Assert(actions.SequenceEqual(["inspect existing"]), "reuse the existing client");
+
+        foreach (var failOpening in new[] { false, true })
+        {
+            actions.Clear();
+            try
+            {
+                await OopzDesktop.WithSelfCheckClient(opened =>
+                    {
+                        opened();
+                        return failOpening ? Task.FromException(new TimeoutException("test startup timeout")) : Task.CompletedTask;
+                    },
+                    _ => Task.FromCanceled(new CancellationToken(canceled: true)),
+                    () => { actions.Add("exit"); return Task.CompletedTask; });
+                throw new Exception("Self-check failure was swallowed");
+            }
+            catch (Exception error) when (error is TimeoutException or OperationCanceledException) { }
+            Assert(actions.SequenceEqual(["exit"]), "self-check always releases an owned client after startup timeout or inspection cancellation");
+        }
         Console.WriteLine("PASS bounded first-launch identity retries and Oopz exit after sharing");
+        Console.WriteLine("PASS self-check closes its own Oopz only, including timeout and cancellation");
     }
 
     static void Assert(bool condition, string message)

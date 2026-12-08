@@ -8,6 +8,10 @@ using System.Text.Json;
 
 // Protocol adaptation of Ooptra (MIT). See third_party/Ooptra/NOTICE.txt.
 sealed class OopzAuthenticationException(string message) : Exception(message);
+sealed class OopzPermissionException(int statusCode) : InvalidOperationException("Oopz 拒绝了当前操作，请检查频道权限或账号验证要求；已有登录会话已保留。")
+{
+    public int StatusCode { get; } = statusCode;
+}
 
 sealed class OopzSession
 {
@@ -121,7 +125,7 @@ sealed class OopzApi : IDisposable
         if ((int)response.StatusCode == 401 || session is null && (int)response.StatusCode is 403 or 428)
             throw new OopzAuthenticationException("Oopz 会话认证未通过，请重新登录。");
         if ((int)response.StatusCode is 403 or 428)
-            throw new InvalidOperationException("Oopz 拒绝了当前操作，请检查频道权限或账号验证要求；已有登录会话已保留。");
+            throw new OopzPermissionException((int)response.StatusCode);
         if (!response.IsSuccessStatusCode) throw new HttpRequestException($"Oopz 接口请求失败（HTTP {(int)response.StatusCode}）。", null, response.StatusCode);
         using var payload = JsonDocument.Parse(await response.Content.ReadAsStringAsync(stop));
         var root = payload.RootElement;

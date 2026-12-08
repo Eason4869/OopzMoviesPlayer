@@ -15,6 +15,7 @@
       <button type="button" data-page="screening" aria-current="page"><span class="nav-icon icon-play" aria-hidden="true"></span>放映台</button>
       <button type="button" data-page="oopz"><span class="nav-icon icon-rooms" aria-hidden="true"></span>Oopz 管理</button>
       <button type="button" data-page="sources"><span class="nav-icon icon-source" aria-hidden="true"></span>视频源</button>
+      <button type="button" data-page="diagnostics"><span class="nav-icon icon-log" aria-hidden="true"></span>日志</button>
       <button type="button" data-page="preferences"><span class="nav-icon icon-settings" aria-hidden="true"></span>设置</button>
     </nav>
     <div class="rail-foot"><span class="status-dot" id="rail-dot"></span><span id="rail-state">正在连接本机</span></div>
@@ -94,6 +95,22 @@
       </div>
       <section class="panel source-default"><h2>默认播放设置</h2><form id="source-form"><label for="default-site">默认视频源</label><select id="default-site"><option value="bili">B 站</option><option value="tencent">腾讯视频</option></select><button class="primary" type="submit">保存默认视频源</button></form><p class="hint">优先使用 1080p。最高可播画质低于 1080p 时，使用最高可用画质。</p></section>
     </section>
+    <section id="diagnostics" class="page" aria-labelledby="diagnostics-title" hidden>
+      <header class="page-heading"><h1 id="diagnostics-title">日志</h1></header>
+      <section class="panel diagnostic-panel" aria-label="运行日志">
+        <div class="diagnostic-tools">
+          <label class="sr-only" for="diagnostic-search">搜索日志</label>
+          <input id="diagnostic-search" type="search" placeholder="搜索日志">
+          <label class="sr-only" for="diagnostic-level">日志级别</label>
+          <select id="diagnostic-level">
+            <option value="">全部级别</option><option value="info">信息</option><option value="warning">警告</option><option value="error">错误</option>
+          </select>
+        </div>
+        <p id="diagnostic-status" class="hint" role="status">正在读取日志</p>
+        <ol id="diagnostic-entries" class="diagnostic-entries" aria-label="日志条目，最新在前"></ol>
+      </section>
+    </section>
+
     <section id="preferences" class="page" aria-labelledby="preferences-title" hidden>
       <header class="page-heading"><h1 id="preferences-title">设置</h1></header>
       <form id="app-settings-form">

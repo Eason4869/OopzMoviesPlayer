@@ -5,10 +5,53 @@ let settings;
 let noticeTimer;
 let receivedSettings = false;
 let domains = [];
+let diagnosticsTimer;
+let diagnosticSnapshot;
+let diagnosticsJson;
+const diagnosticLevels = { info: '信息', warning: '警告', error: '错误' };
+const diagnosticTime = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium', hourCycle: 'h23' });
 
 byId('run-self-check').onclick = () => send('self-check');
 byId('check-updates').onclick = () => send('check-updates');
 byId('install-update').onclick = () => send('install-update');
+byId('diagnostic-search').oninput = showDiagnostics;
+byId('diagnostic-level').onchange = showDiagnostics;
+
+function showDiagnostics() {
+  if (!diagnosticSnapshot) return;
+  const { entries, storageUnavailable } = diagnosticSnapshot;
+  const level = byId('diagnostic-level').value;
+  const query = byId('diagnostic-search').value.trim().toLocaleLowerCase();
+  const filtered = entries.filter(item => (!level || item.level === level) &&
+    [item.category, item.message, item.detail].some(text => text.toLocaleLowerCase().includes(query)));
+  const summary = entries.length === 0 ? '暂无日志' : filtered.length === 0 ? '没有匹配的日志' : `显示 ${filtered.length} / ${entries.length} 条`;
+  byId('diagnostic-status').textContent = storageUnavailable ? `${summary} · 本地日志暂时无法保存` : summary;
+  byId('diagnostic-entries').replaceChildren(...filtered.map(item => {
+    const row = document.createElement('li');
+    const time = document.createElement('time');
+    time.dateTime = item.time;
+    time.textContent = diagnosticTime.format(new Date(item.time));
+    const badge = document.createElement('span');
+    badge.className = 'diagnostic-level';
+    badge.dataset.level = item.level;
+    badge.textContent = diagnosticLevels[item.level];
+    const body = document.createElement('div');
+    const category = document.createElement('span');
+    category.className = 'diagnostic-category';
+    category.textContent = item.category;
+    const message = document.createElement('p');
+    message.textContent = item.message;
+    body.append(category, message);
+    if (item.detail) {
+      const detail = document.createElement('p');
+      detail.className = 'hint';
+      detail.textContent = item.detail;
+      body.append(detail);
+    }
+    row.append(time, badge, body);
+    return row;
+  }));
+}
 
 function showSelfCheck({ running, checkedAt, items }) {
   byId('run-self-check').disabled = running;
@@ -34,6 +77,7 @@ function showUpdate({ version, message, checking, available, canInstall }) {
 }
 
 function navigate(page) {
+  clearInterval(diagnosticsTimer);
   for (const panel of document.querySelectorAll('.page')) panel.hidden = panel.id !== page;
   for (const link of document.querySelectorAll('nav [data-page]')) {
     if (link.dataset.page === page) link.setAttribute('aria-current', 'page');
@@ -41,6 +85,10 @@ function navigate(page) {
   }
   byId(page + '-title').setAttribute('tabindex', '-1');
   byId(page + '-title').focus();
+  if (page === 'diagnostics') {
+    send('diagnostics');
+    diagnosticsTimer = setInterval(() => send('diagnostics'), 2500);
+  }
 }
 
 document.addEventListener('click', event => {
@@ -173,6 +221,13 @@ bridge?.addEventListener('message', ({ data }) => {
   if (data.type === 'settings') updateSettings(data.value);
   if (data.type === 'status') updateStatus(data.value);
   if (data.type === 'self-check') showSelfCheck(data.value);
+  if (data.type === 'diagnostics') {
+    const snapshot = JSON.stringify(data.value);
+    if (snapshot === diagnosticsJson) return;
+    diagnosticsJson = snapshot;
+    diagnosticSnapshot = data.value;
+    showDiagnostics();
+  }
   if (data.type === 'update') showUpdate(data.value);
   if (data.type === 'path') byId('clientPath').value = data.value;
   if (data.type === 'directory') {

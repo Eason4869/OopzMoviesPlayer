@@ -59,6 +59,7 @@ sealed class Dashboard : Form
     readonly Queue<ProjectionRequest> requests = new();
     readonly Queue<(OopzChatAddress Address, string Text)> channelReplies = new();
     readonly OopzCredentialStore oopzCredentials;
+    readonly DiagnosticLog diagnostics;
     readonly PortableUpdate updater = new();
     readonly CancellationTokenSource lifetime = new();
     readonly bool browserDebuggingEnabled = Environment.GetEnvironmentVariable("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")?
@@ -80,6 +81,7 @@ sealed class Dashboard : Form
     bool discovering;
     bool sendingReplies;
     bool selfChecking;
+    Task? selfCheckTask;
     DateTimeOffset? selfCheckedAt;
     SelfCheckItem[] selfCheck = [];
     bool checkingUpdate;
@@ -89,6 +91,7 @@ sealed class Dashboard : Form
     bool verificationClaimed;
     AppSettings? playbackClient;
     string service = "正在启动";
+    (string Message, string Detail)? listenerIssue;
     string nowPlaying = "";
     ProjectionRequest? currentRequest;
     CancellationTokenSource? playback;
@@ -102,7 +105,8 @@ sealed class Dashboard : Form
         // Never silently promote the old single-account credentials to A.
         var commandProfile = Path.Combine(files.Root, "CommandAccount");
         oopzCredentials = new(commandProfile);
-        backend = new(commandProfile, oopzCredentials);
+        diagnostics = new(files.Root);
+        backend = new(commandProfile, oopzCredentials, diagnostics);
         this.verification = verification;
         settings = files.Load();
         Text = "Oopz放映员";
@@ -150,6 +154,7 @@ sealed class Dashboard : Form
             RestoreDashboard();
 
         service = !settings.Configured ? "请先设置放映频道" : settings.AutoStart ? "正在检查 Oopz" : "监听已暂停";
+        diagnostics.Write("info", "应用", $"放映员 {Program.Version.ToString(3)} 已启动。", service);
         timer.Start();
         if (verification is null)
         {
@@ -168,11 +173,15 @@ sealed class Dashboard : Form
             Hide();
             return;
         }
-        if ((!broadcast && !busy && playbackClient is null) || closing || e.CloseReason == CloseReason.WindowsShutDown) return;
+        if ((!broadcast && !busy && playbackClient is null && !selfChecking) || closing || e.CloseReason == CloseReason.WindowsShutDown) return;
         e.Cancel = true;
         closing = true;
         timer.Stop();
-        try { await Stop(clearQueue: true); }
+        try
+        {
+            if (selfCheckTask is { } check) await check;
+            await Stop(clearQueue: true);
+        }
         catch (Exception) { player?.Close(); }
         Close();
     }
@@ -297,6 +306,7 @@ sealed class Dashboard : Form
                     break;
                 case "stop": await Stop(clearQueue: true); break;
                 case "self-check": await RunSelfCheck(); break;
+                case "diagnostics": Send("diagnostics", diagnostics.Read()); break;
                 case "check-updates": await CheckForUpdates(automatic: false); break;
                 case "install-update": await InstallUpdate(); break;
                 case "refresh": await Tick(); SendStatus(); break;
@@ -343,7 +353,7 @@ sealed class Dashboard : Form
         }
     }
 
-    bool CanRestartForUpdate => !busy && !broadcast && playbackClient is null && ending is null && requests.Count == 0 &&
+    bool CanRestartForUpdate => !busy && !broadcast && !selfChecking && playbackClient is null && ending is null && requests.Count == 0 &&
         (currentRequest is null || player is null || player.IsDisposed) && !authenticating;
 
     async Task InstallUpdate()
@@ -392,9 +402,19 @@ sealed class Dashboard : Form
 
     void SendSelfCheck() => Send("self-check", new { running = selfChecking, checkedAt = selfCheckedAt, items = selfCheck });
 
-    async Task RunSelfCheck()
+    Task RunSelfCheck()
     {
-        if (selfChecking || closing) return;
+        if (selfChecking || closing) return Task.CompletedTask;
+        if (busy || broadcast || playbackClient is not null || ending is not null)
+        {
+            Send("notice", "请在放映结束后运行自检。");
+            return Task.CompletedTask;
+        }
+        return selfCheckTask = CheckConfiguration();
+    }
+
+    async Task CheckConfiguration()
+    {
         selfChecking = true;
         SendSelfCheck();
         var scope = settings;
@@ -402,24 +422,11 @@ sealed class Dashboard : Form
         {
             var path = OopzDesktop.Find(scope);
             var pathReady = File.Exists(path) && Path.GetFileName(path).ToLowerInvariant() is "oopz-runner.exe" or "oopz.exe";
-            var processReady = OopzDesktop.HasProcess;
-            var windowReady = OopzDesktop.IsRunning;
             var items = new List<SelfCheckItem>
             {
-                new("客户端路径", pathReady, pathReady ? path : "未找到有效路径。请在 Oopz 管理中设置客户端路径。"),
-                new("客户端进程", processReady, processReady ? "当前 Windows 会话中已检测到 Oopz。" : "当前 Windows 会话中尚未启动 Oopz。"),
-                new("客户端窗口", windowReady, windowReady ? "已找到客户端主窗口。" : "请打开 Oopz 主窗口。")
+                new("客户端路径", pathReady, pathReady ? path : "未找到有效路径。请在 Oopz 管理中设置客户端路径。")
             };
-            if (windowReady)
-            {
-                try
-                {
-                    var recognized = await Desktop("self-check", scope, stop: lifetime.Token, readOnly: true);
-                    items.Add(new("客户端界面识别", recognized.Ok, recognized.Message));
-                }
-                catch (Exception error) { items.Add(new("客户端界面识别", false, error.Message)); }
-            }
-            else items.Add(new("客户端界面识别", false, "打开客户端主窗口后可重新识别。"));
+            await CheckDesktop(scope, items, lifetime.Token);
 
             var bound = !string.IsNullOrEmpty(scope.BroadcastAccountId);
             var sameAccount = bound && scope.BroadcastAccountId == backend.AccountId;
@@ -431,14 +438,72 @@ sealed class Dashboard : Form
                 : scope.Configured ? "等待指令账号连接并核对频道。" : "请先配置放映域、文字频道和语音频道。"));
             items.Add(new("放映语音频道", scope.Configured, scope.Configured ? $"已配置 {scope.VoiceChannel}。" : "请设置放映语音频道。"));
             selfCheck = [.. items];
+            var pending = items.Count(item => !item.Ok);
+            diagnostics.Write(pending == 0 ? "info" : "warning", "自检", "Oopz 自检已完成。",
+                pending == 0 ? "全部通过。" : $"待检查项目：{string.Join("、", items.Where(item => !item.Ok).Select(item => item.Name))}。");
         }
-        catch (Exception error) { selfCheck = [new("运行自检", false, error.Message)]; }
+        catch (Exception error)
+        {
+            selfCheck = [new("运行自检", false, error.Message)];
+            diagnostics.Write("error", "自检", "运行自检失败。", DiagnosticLog.Describe(error));
+        }
         finally
         {
             selfCheckedAt = DateTimeOffset.Now;
             selfChecking = false;
-            if (!closing && !IsDisposed) SendSelfCheck();
+            if (!closing && !IsDisposed) { SendSelfCheck(); StartNext(); SendStatus(); }
         }
+    }
+
+    async Task CheckDesktop(AppSettings scope, List<SelfCheckItem> items, CancellationToken stop)
+    {
+        await desktop.WaitAsync(stop);
+        try
+        {
+            var existing = OopzDesktop.HasProcess;
+            bool processReady = false, windowReady = false;
+            OopzResult? recognized = null;
+            string? exitFailure = null;
+            try
+            {
+                await OopzDesktop.WithSelfCheckClient(
+                    opened => OopzDesktop.EnsureWindow(scope, stop, activate: false, existing ? null : opened),
+                    async started =>
+                    {
+                        processReady = OopzDesktop.HasProcess;
+                        windowReady = OopzDesktop.IsRunning;
+                        if (started)
+                        {
+                            diagnostics.Write("info", "自检", "已启动 Oopz 客户端，正在读取界面。");
+                            await OopzDesktop.IdentifyWithRetry(true, token => OopzDesktop.Run("identity", scope, stop: token), stop);
+                        }
+                        recognized = await OopzDesktop.Run("self-check", scope, stop: stop, readOnly: true);
+                    },
+                    async () =>
+                    {
+                        try
+                        {
+                            await OopzDesktop.Exit(scope);
+                            diagnostics.Write("info", "自检", "已关闭自检启动的 Oopz 客户端。");
+                        }
+                        catch (Exception error)
+                        {
+                            exitFailure = error.Message;
+                            diagnostics.Write("error", "自检", "关闭自检启动的客户端失败。", DiagnosticLog.Describe(error));
+                        }
+                    });
+            }
+            catch (Exception error)
+            {
+                recognized = new(false, error.Message, []);
+                diagnostics.Write("warning", "自检", "客户端检查未完成。", DiagnosticLog.Describe(error));
+            }
+            items.Add(new("客户端进程", processReady, processReady ? "已检测到 Oopz 进程。" : "未确认 Oopz 进程就绪。"));
+            items.Add(new("客户端窗口", windowReady, windowReady ? "已找到客户端主窗口。" : "未确认客户端主窗口就绪。"));
+            items.Add(new("客户端界面识别", recognized?.Ok == true, recognized?.Message ?? "未确认客户端界面。"));
+            if (exitFailure is not null) items.Add(new("退出客户端", false, exitFailure));
+        }
+        finally { desktop.Release(); }
     }
 
     async Task Tick()
@@ -455,22 +520,39 @@ sealed class Dashboard : Form
             {
                 if (Visible && DateTimeOffset.UtcNow >= nextDiscovery) await DiscoverRooms();
                 service = "请先设置放映频道";
+                ReportListenerIssue("等待配置放映频道。", level: "info");
                 SendStatus();
                 return;
             }
-            if (!settings.AutoStart) { await backend.StopListening(); service = "监听已暂停"; SendStatus(); return; }
+            if (!settings.AutoStart)
+            {
+                await backend.StopListening();
+                service = "监听已暂停";
+                ReportListenerIssue("已暂停后台监听。", level: "info");
+                SendStatus();
+                return;
+            }
             if (authenticating) return;
             var scope = settings;
             await backend.RefreshDirectory();
             if (scope != settings) return;
             var target = backend.Directory.Find(scope.Domain, scope.TextChannel);
-            if (target is null) { await backend.StopListening(); embeddedReady = false; service = "未在已登录账号中找到所选域和文字频道，请刷新列表。"; SendStatus(); return; }
+            if (target is null)
+            {
+                await backend.StopListening();
+                embeddedReady = false;
+                service = "未在已登录账号中找到所选域和文字频道，请刷新列表。";
+                ReportListenerIssue(service);
+                SendStatus();
+                return;
+            }
             if (scope.ChatAddress != target)
             {
                 scope = scope with { AreaId = target.Area, TextChannelId = target.Channel };
                 files.Save(scope); settings = scope; SendSettings();
             }
             await backend.Listen(target);
+            listenerIssue = null; // Connection and retry events are recorded by the WebSocket worker.
             embeddedReady = backend.Connected;
             service = backend.Status;
             if (!embeddedReady) { Proof("等待频道", service); SendStatus(); return; }
@@ -516,19 +598,41 @@ sealed class Dashboard : Form
             foreach (var message in received)
             {
                 if (scope != settings || closing) break;
-                if (ProjectionCommand.Parse(message.Text) is not { } command) continue;
+                if (ProjectionCommand.Parse(message.Text) is not { } command)
+                {
+                    diagnostics.Write("warning", "频道指令", "忽略无法识别的指令。");
+                    continue;
+                }
                 try { await HandleCommand(command, scope, message.Address); }
-                catch (Exception error) { service = error.Message; Send("error", service); }
+                catch (Exception error)
+                {
+                    service = error.Message;
+                    diagnostics.Write("error", "频道指令", $"处理 {command.Kind} 指令失败。", DiagnosticLog.Describe(error));
+                    Send("error", service);
+                }
             }
             StartNext();
             SendStatus();
         }
-        catch (Exception e) { service = e.Message; SendStatus(); }
+        catch (Exception error)
+        {
+            service = error.Message;
+            ReportListenerIssue("后台监听检查失败。", DiagnosticLog.Describe(error));
+            SendStatus();
+        }
         finally { scanning = false; }
+    }
+
+    void ReportListenerIssue(string message, string detail = "", string level = "warning")
+    {
+        if (listenerIssue == (message, detail)) return;
+        listenerIssue = (message, detail);
+        diagnostics.Write(level, "监听", message, detail);
     }
 
     async Task HandleCommand(ProjectionCommand command, AppSettings scope, OopzChatAddress address)
     {
+        diagnostics.Write("info", "频道指令", $"收到 {command.Kind} 指令。");
         switch (command.Kind)
         {
             case CommandKind.Request:
@@ -574,6 +678,7 @@ sealed class Dashboard : Form
         if (!CanReply(address)) return;
         if (channelReplies.Count >= 64)
         {
+            diagnostics.Write("warning", "频道回复", "回复队列已满。", "本条回复未发送。");
             Send("error", "频道回复正在积压，请稍后重试。");
             return;
         }
@@ -590,9 +695,17 @@ sealed class Dashboard : Form
             while (!closing && channelReplies.TryDequeue(out var reply))
             {
                 if (!CanReply(reply.Address)) continue;
-                try { await backend.Send(reply.Address, reply.Text, token); }
+                try
+                {
+                    await backend.Send(reply.Address, reply.Text, token);
+                    diagnostics.Write("info", "频道回复", "已收到频道回复的发送回执。");
+                }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
-                catch (Exception error) { if (!closing) Send("error", $"频道回复失败。{error.Message}"); }
+                catch (Exception error)
+                {
+                    diagnostics.Write("error", "频道回复", "发送频道回复失败。", DiagnosticLog.Describe(error));
+                    if (!closing) Send("error", $"频道回复失败。{error.Message}");
+                }
             }
         }
         finally { sendingReplies = false; }
@@ -616,7 +729,7 @@ sealed class Dashboard : Form
             return;
         }
         var position = requests.Count;
-        var startsNow = ending is null && playbackClient is null && !busy && !broadcast && position == 1;
+        var startsNow = ending is null && playbackClient is null && !busy && !broadcast && !selfChecking && position == 1;
         ReplyInChannel(address, (startsNow ? "正在准备播放" : $"已加入列队第 {position} 位") + $"｜{request.DisplayName()}");
         StartNext();
     }
@@ -695,7 +808,7 @@ sealed class Dashboard : Form
 
     void StartNext()
     {
-        if (closing || ending is not null || busy || broadcast || playbackClient is not null || !requests.TryDequeue(out var request)) return;
+        if (closing || ending is not null || busy || broadcast || selfChecking || playbackClient is not null || !requests.TryDequeue(out var request)) return;
         starting = Play(request, settings);
     }
 
@@ -1094,6 +1207,17 @@ static class OopzDesktop
             if (IsRunning) return true;
         }
         throw new InvalidOperationException("等待 Oopz 桌面客户端启动超时。");
+    }
+
+    internal static async Task WithSelfCheckClient(Func<Action, Task> open, Func<bool, Task> inspect, Func<Task> exit)
+    {
+        var owned = false;
+        try
+        {
+            await open(() => owned = true);
+            await inspect(owned);
+        }
+        finally { if (owned) await exit(); }
     }
 
     internal static async Task<OopzResult> IdentifyWithRetry(bool started,

@@ -8,6 +8,7 @@ sealed class OopzBackend : IAsyncDisposable
     readonly OopzApi api;
     readonly OopzCredentialStore credentials;
     readonly OopzSessionStore store;
+    readonly DiagnosticLog? diagnostics;
     readonly SemaphoreSlim loginGate = new(1);
     readonly SemaphoreSlim directoryGate = new(1);
     readonly object inboxGate = new();
@@ -42,12 +43,13 @@ sealed class OopzBackend : IAsyncDisposable
         catch (OopzAuthenticationException) { await RejectSession(active); throw; }
     }
 
-    public OopzBackend(string root, OopzCredentialStore credentials) : this(root, credentials, OopzApi.Create()) { }
+    public OopzBackend(string root, OopzCredentialStore credentials, DiagnosticLog diagnostics) : this(root, credentials, OopzApi.Create(), diagnostics) { }
 
-    internal OopzBackend(string root, OopzCredentialStore credentials, OopzApi api)
+    internal OopzBackend(string root, OopzCredentialStore credentials, OopzApi api, DiagnosticLog? diagnostics = null)
     {
         this.api = api;
         this.credentials = credentials;
+        this.diagnostics = diagnostics;
         store = new(root);
         session = store.Load();
         loginRejected = session?.RequiresLogin == true;
@@ -61,6 +63,7 @@ sealed class OopzBackend : IAsyncDisposable
         try
         {
             status = "正在通过 Oopz 接口登录…";
+            diagnostics?.Write("info", "后台登录", "正在登录指令账号。");
             var fresh = await api.Login(login, session?.Device ?? Guid.NewGuid().ToString(), stop);
             store.Save(fresh);
             credentials.Save(login);
@@ -71,8 +74,19 @@ sealed class OopzBackend : IAsyncDisposable
             directoryUpdated = default;
             lock (inboxGate) inbox = new();
             status = "后台登录成功";
+            diagnostics?.Write("info", "后台登录", "指令账号登录成功。");
         }
-        catch (OopzAuthenticationException) { status = "登录未通过，请检查账号密码或验证限制。"; throw; }
+        catch (OopzAuthenticationException error)
+        {
+            status = "登录未通过，请检查账号密码或验证限制。";
+            diagnostics?.Write("error", "后台登录", status, DiagnosticLog.Describe(error));
+            throw;
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            diagnostics?.Write("error", "后台登录", "指令账号登录失败。", DiagnosticLog.Describe(error));
+            throw;
+        }
         finally { loginGate.Release(); }
     }
 
@@ -89,15 +103,18 @@ sealed class OopzBackend : IAsyncDisposable
             var device = session?.Device ?? Guid.NewGuid().ToString();
             try
             {
+                diagnostics?.Write("info", "后台登录", "正在尝试恢复保存的登录会话。");
                 var fresh = await api.Login(saved, device, stop);
                 store.Save(fresh);
                 session = fresh;
+                diagnostics?.Write("info", "后台登录", "已恢复指令账号会话。");
                 return fresh;
             }
             catch (OopzAuthenticationException)
             {
                 loginRejected = true;
                 status = "保存的登录信息未通过验证，请重新后台登录。";
+                diagnostics?.Write("warning", "后台登录", status);
                 session = new() { Device = device, Person = session?.Person ?? "", RequiresLogin = true };
                 store.Save(session);
                 throw;
@@ -129,6 +146,7 @@ sealed class OopzBackend : IAsyncDisposable
             if (!ReferenceEquals(active, session)) return; // A login/account switch won the race.
             directory = fresh;
             directoryUpdated = DateTimeOffset.UtcNow;
+            diagnostics?.Write("info", "监听", "已刷新域和频道列表。", $"读取到 {fresh.AreaIds.Length} 个域。");
         }
         catch (OopzAuthenticationException)
         {
@@ -150,6 +168,7 @@ sealed class OopzBackend : IAsyncDisposable
             connected = false;
             directoryUpdated = default;
             status = RejectedStatus;
+            diagnostics?.Write("warning", "后台登录", RejectedStatus);
             store.Save(session);
         }
         finally { loginGate.Release(); }
@@ -162,6 +181,7 @@ sealed class OopzBackend : IAsyncDisposable
         address = target;
         lock (inboxGate) inbox = new();
         listening = new();
+        diagnostics?.Write("info", "监听", "开始监听文字频道。", $"域 ID {target.Area} · 频道 ID {target.Channel}");
         worker = Run(target, listening.Token);
     }
 
@@ -192,6 +212,7 @@ sealed class OopzBackend : IAsyncDisposable
         var failures = 0;
         while (!stop.IsCancellationRequested)
         {
+            var retryReason = "服务已断开连接。";
             var socketId = Guid.NewGuid().ToString("N");
             using var socket = new ClientWebSocket();
             using var round = CancellationTokenSource.CreateLinkedTokenSource(stop);
@@ -199,6 +220,7 @@ sealed class OopzBackend : IAsyncDisposable
             try
             {
                 status = "正在连接 Oopz 消息服务…";
+                diagnostics?.Write("info", "WebSocket", "正在连接 Oopz 消息服务。", $"连接尝试 {failures + 1}");
                 active = await EnsureSession(stop);
                 socket.Options.SetRequestHeader("Origin", "https://web.oopz.cn");
                 using (var connect = CancellationTokenSource.CreateLinkedTokenSource(stop))
@@ -226,19 +248,25 @@ sealed class OopzBackend : IAsyncDisposable
                 // Scheduled renewal is not an authentication rejection.
                 nextLogin = default;
                 status = "正在自动续期 Oopz 会话。";
+                retryReason = status;
                 failures = 0;
             }
             catch (OopzAuthenticationException)
             {
+                diagnostics?.Write("warning", "WebSocket", "监听因认证失败而停止。");
                 await RejectSession(active);
                 break;
             }
             catch (Exception error) when (error is WebSocketException or OperationCanceledException or System.Net.Http.HttpRequestException or InvalidOperationException or JsonException)
             {
                 status = "Oopz 消息连接中断，稍后自动重连。";
+                retryReason = DiagnosticLog.Describe(error);
             }
             finally { connected = false; lock (inboxGate) inbox.Close(socketId); }
-            try { await Task.Delay(TimeSpan.FromSeconds(Math.Min(60, Math.Pow(2, Math.Min(++failures, 6)))), stop); }
+            if (stop.IsCancellationRequested) break;
+            var delay = TimeSpan.FromSeconds(Math.Min(60, Math.Pow(2, Math.Min(++failures, 6))));
+            diagnostics?.Write("warning", "WebSocket", $"{delay.TotalSeconds:0} 秒后自动重连。", retryReason);
+            try { await Task.Delay(delay, stop); }
             catch (OperationCanceledException) { break; }
         }
     }
@@ -261,6 +289,7 @@ sealed class OopzBackend : IAsyncDisposable
             } while (!part.EndOfMessage);
             var raw = Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length);
             CheckAuth(raw);
+            if (!connected) diagnostics?.Write("info", "WebSocket", "已连接并收到服务事件，正在监听文字频道。");
             connected = true;
             status = "独立 WebSocket 正在监听文字频道";
             lock (inboxGate) inbox.Receive(id, raw);
@@ -293,9 +322,11 @@ sealed class OopzBackend : IAsyncDisposable
 
     public async Task StopListening()
     {
+        var hadListener = address is not null;
         listening?.Cancel();
         if (worker is not null) { try { await worker; } catch (Exception) { } }
         listening?.Dispose(); listening = null; worker = null; address = null; connected = false;
+        if (hadListener) diagnostics?.Write("info", "监听", "已停止监听文字频道。");
     }
     public async Task Forget()
     {
@@ -307,6 +338,7 @@ sealed class OopzBackend : IAsyncDisposable
             directory = new(); directoryUpdated = default;
             lock (inboxGate) inbox = new();
             status = "已清除后台登录信息。";
+            diagnostics?.Write("info", "后台登录", status);
         }
         finally { loginGate.Release(); }
     }
